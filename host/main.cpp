@@ -17,9 +17,16 @@
 // While free, the room and the camera's position are logged every second ("host: free ..."): a camera that moves
 // while the stick is held shows the player walking. L360_STOP_AFTER_FREE=N ends the run N frames after free.
 // The log goes to stderr and to L360_LOG when set. It checks the big-endian path of the game before the console.
+// L360_GX_CHECK=1 (with RE4_GX_DRAIN=1) checks the vertices the GX decoder makes, as the console's renderer would get
+// them: positions finite, normals' lengths, and how far apart a mesh's neighbouring vertices lie against its size (the
+// byte order of a vertex array wrong scatters them: "step against their box" 0.36 instead of 0.10). With
+// L360_GX_VERIFY=1 the decoder also checks its fast converters against CubeEvil4's (patches/port/0005).
+// l360_profile_mark: an empty function called when the player is free (0) and at L360_STOP_AFTER_FREE (1), where
+// tools/profile's QEMU plugin takes its counts.
 #include "l360_console_io.h"
 #include "leon360_modules.h"
 #include "re4_core.h"
+#include "re4_gx_frame.h"
 #include "re4_runtime.h"
 
 #include <pthread.h>
@@ -216,6 +223,8 @@ static bool gWasFree;
 static unsigned gLastRoom = 0xFFFFFFFFu;
 static volatile bool gWayInDone;  // the first room after the boot room loaded: L360_PAD ends
 
+extern "C" void l360_profile_mark(unsigned what);
+
 static void watchFrame(unsigned frame)
 {
     if (frame % 15 != 0) {
@@ -244,6 +253,7 @@ static void watchFrame(unsigned frame)
     if (gFreeFrame < 0 && frame - gFreeSince >= 300) {
         gFreeFrame = (long) frame;
         re4_log("host: the player is free in room r%03x at frame %u", room, frame);
+        l360_profile_mark(0);
     }
     if (gFreeFrame >= 0 && frame - gLastLog >= 30) {
         gLastLog = frame;
@@ -251,6 +261,13 @@ static void watchFrame(unsigned frame)
                 room, gSnap.cameraValid ? "at" : "unknown", gSnap.cameraEye[0], gSnap.cameraEye[1],
                 gSnap.cameraEye[2], (unsigned) gSnap.nModels);
     }
+}
+
+// tools/profile/tbprof.c (mark=): each call writes a snapshot of the instruction counts. Called when the player is
+// found free (snapshot 0) and when L360_STOP_AFTER_FREE ends the run (snapshot 1): their difference is the play.
+extern "C" __attribute__((noinline)) void l360_profile_mark(unsigned what)
+{
+    __asm__ __volatile__("" : : "r"(what) : "memory");
 }
 
 static void crashHandler(int sig, siginfo_t* si, void* context)
@@ -273,8 +290,108 @@ static void crashHandler(int sig, siginfo_t* si, void* context)
 
 static unsigned gStopFrame;
 
+// L360_GX_CHECK=1: the GX chunks are taken as the console's renderer takes them (the decoder records every picture,
+// converting its vertices), and what it decoded is checked: the normals of the draws that have them unit length (the
+// game's are; a misread byte order gives anything), positions and the XF words (matrices, lights) finite and below
+// 1e7. A line every 300 pictures: "host: GX check ...".
+static bool gGxCheck;
+static unsigned gGxPictures;
+static double gNrm, gNrmUnit, gPos, gPosOk, gXf, gXfOk, gDraws, gVertices;
+// the meshes' coherence: in a draw of 32 vertices or more, the mean step from one vertex to the next against the
+// diagonal of its box (a mesh's neighbours are close; misread 16-bit positions scatter over the box)
+static double gMeshes, gCoherent, gStepRatio;
+static double gLen[7];  // normals' lengths: < 0.1, < 0.5, < 0.9, < 1.1, < 1.5, < 2.5, more
+
+static bool plausible(float v)
+{
+    return v == v && v < 1e7f && v > -1e7f;
+}
+
+static void checkChunk(const Re4GxChunk* c)
+{
+    const uint32_t* w = c->ops;
+    const uint32_t* end = c->ops + c->opWords;
+    while (w < end) {
+        const uint32_t op = *w & 0xFF, n = *w >> 8;
+        const uint32_t* p = w + 1;
+        w = p + n;
+        if (op == RE4_GX_OP_DRAW && n * 4 >= sizeof(Re4GxDraw)) {
+            Re4GxDraw d;
+            memcpy(&d, p, sizeof d);
+            gDraws++;
+            gVertices += d.vertexCount;
+            const uint8_t* v = c->vertices + d.vertexOffset;
+            if (d.vertexCount >= 32 && d.vertexOffset + d.vertexCount * d.stride <= c->vertexBytes) {
+                float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, last[3] = {0, 0, 0};
+                double steps = 0;
+                for (uint32_t i = 0; i < d.vertexCount; i++) {
+                    float q[3];
+                    memcpy(q, v + i * d.stride, 12);
+                    for (int k = 0; k < 3; k++) {
+                        lo[k] = q[k] < lo[k] ? q[k] : lo[k];
+                        hi[k] = q[k] > hi[k] ? q[k] : hi[k];
+                    }
+                    if (i) {
+                        const double dx = q[0] - last[0], dy = q[1] - last[1], dz = q[2] - last[2];
+                        steps += __builtin_sqrt(dx * dx + dy * dy + dz * dz);
+                    }
+                    memcpy(last, q, 12);
+                }
+                const double dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
+                const double diag = __builtin_sqrt(dx * dx + dy * dy + dz * dz);
+                if (diag > 0) {
+                    const double ratio = steps / (d.vertexCount - 1) / diag;
+                    gMeshes++;
+                    gStepRatio += ratio;
+                    gCoherent += ratio < 0.2;
+                }
+            }
+            for (uint32_t i = 0; i < d.vertexCount && d.vertexOffset + (i + 1) * d.stride <= c->vertexBytes; i++) {
+                float f[6];
+                memcpy(f, v + i * d.stride, (d.layout & RE4_GX_V_NORMAL) ? 24 : 12);
+                gPos++;
+                gPosOk += plausible(f[0]) && plausible(f[1]) && plausible(f[2]);
+                if (d.layout & RE4_GX_V_NORMAL) {
+                    const float len2 = f[3] * f[3] + f[4] * f[4] + f[5] * f[5];
+                    gNrm++;
+                    gNrmUnit += len2 > 0.64f && len2 < 1.44f;
+                    const float len = __builtin_sqrtf(len2);
+                    gLen[len < 0.1f ? 0 : len < 0.5f ? 1 : len < 0.9f ? 2 : len < 1.1f ? 3 : len < 1.5f ? 4
+                         : len < 2.5f ? 5 : 6]++;
+                }
+            }
+        } else if (op == RE4_GX_OP_XF && n >= 2 && p[0] < 0x0800) {
+            for (uint32_t i = 1; i < n; i++) {
+                float f;
+                memcpy(&f, &p[i], 4);
+                gXf++;
+                gXfOk += plausible(f);
+            }
+        }
+    }
+    if (++gGxPictures % 300 == 0) {
+        re4_log("host: GX check, %u pictures: %.0f draws and %.0f vertices each; normals unit length %.1f %% (%.0f), "
+                "positions plausible %.1f %%, XF memory words plausible %.1f %% (%.0f)",
+                gGxPictures, gDraws / 300, gVertices / 300, gNrm ? 100 * gNrmUnit / gNrm : 0, gNrm,
+                gPos ? 100 * gPosOk / gPos : 0, gXf ? 100 * gXfOk / gXf : 0, gXf);
+        re4_log("host: GX check: meshes of 32+ vertices %.0f, their step against their box %.3f on average, %.1f %% "
+                "under 0.2; normals' lengths <0.1 %.0f, <0.5 %.0f, <0.9 %.0f, <1.1 %.0f, <1.5 %.0f, <2.5 %.0f, more %.0f",
+                gMeshes, gMeshes ? gStepRatio / gMeshes : 0, gMeshes ? 100 * gCoherent / gMeshes : 0, gLen[0], gLen[1],
+                gLen[2], gLen[3], gLen[4], gLen[5], gLen[6]);
+        gNrm = gNrmUnit = gPos = gPosOk = gXf = gXfOk = gDraws = gVertices = 0;
+        gMeshes = gCoherent = gStepRatio = 0;
+        memset(gLen, 0, sizeof gLen);
+    }
+}
+
 static void frameHook(unsigned frame)
 {
+    if (gGxCheck) {
+        while (const Re4GxChunk* c = re4_core_gx_acquire()) {
+            checkChunk(c);
+            re4_core_gx_release(c);
+        }
+    }
     watchFrame(frame);
     if (gPadN || gPadFreeN) {
         L360Gamepad g;
@@ -293,6 +410,7 @@ static void frameHook(unsigned frame)
     }
     if (gStopAfterFree && gFreeFrame >= 0 && frame >= (unsigned) gFreeFrame + gStopAfterFree) {
         re4_log("leon360 host: %u frames after the player was free, stopping", gStopAfterFree);
+        l360_profile_mark(1);
         if (gWav) {
             wavHeader();
         }
@@ -341,6 +459,9 @@ int main(int argc, char** argv)
     }
     if (const char* stop = getenv("L360_STOP_AFTER_FREE")) {
         gStopAfterFree = (unsigned) strtoul(stop, 0, 10);
+    }
+    if (const char* check = getenv("L360_GX_CHECK")) {
+        gGxCheck = *check == '1';
     }
     re4_add_frame_hook(frameHook);
     pthread_t t;

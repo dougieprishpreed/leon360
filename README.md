@@ -10,7 +10,9 @@ Nothing from the game is included here. You build the console program yourself, 
 
 **Early: disc 1 only, not yet tried on a console.** The Xbox 360 build now has the picture (CubeEvil4's renderer on vulkan4xenon), the sound and the controller, and it builds and links, but nobody has played it on the hardware yet: expect it not to work the first time. Discs 2 and 3 come once disc 1 is playable.
 
-The first time each graphics effect appears it is compiled on the console, which shows as a short stutter. The results are kept in a `shaders` folder next to `default.xex`, so it happens once.
+The first time each graphics effect appears it is compiled on the console, which shows as a short stutter. The results are kept in a `shaders` folder next to `default.xex`, so it happens once, and an area you have been to before gets its effects ready before they show. Keep the `shaders` folder when you put a new `default.xex` on the drive.
+
+Where the console can't keep up, the game leaves out a picture now and then rather than slowing down.
 
 ## What you need
 

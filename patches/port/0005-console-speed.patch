@@ -1,0 +1,535 @@
+diff -ruN a/port/whole/runtime/core_bridge.cpp b/port/whole/runtime/core_bridge.cpp
+--- a/port/whole/runtime/core_bridge.cpp	2026-12-17 12:04:01.068079738 -0500
++++ b/port/whole/runtime/core_bridge.cpp	2026-12-17 12:04:01.069649838 -0500
+@@ -320,6 +320,14 @@
+     gShapes = on ? 1 : 0;
+ }
+ 
++// leon360: the room the game is in (pG->room_id: stage << 8 | room), ~0 while it has none; on the game's thread (the
++// console's frame hook hands it to the render thread, whose shader caches keep each room's programs: l360_render.cpp)
++extern "C" unsigned re4_core_room(void)
++{
++    GLOBAL_WK* g = pG;
++    return live(g) ? (unsigned) g->room_id : ~0u;
++}
++
+ extern "C" void re4_bridge_capture(Re4CoreSnapshot* s)
+ {
+     s->apiVersion = RE4_CORE_API_VERSION;
+diff -ruN a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
+--- a/port/whole/runtime/gx_decode.cpp	2026-12-17 12:04:01.077139338 -0500
++++ b/port/whole/runtime/gx_decode.cpp	2026-12-17 12:04:01.078586938 -0500
+@@ -51,15 +51,23 @@
+ typedef uint32_t u32;
+ typedef uint64_t u64;
+ 
++// leon360: "host order" is the host's. On a big-endian host (the Xbox 360) the game's buffers, the disc's arrays
++// (the byte-order converters do nothing there) and the GameCube's streams are all big-endian: every read is.
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++const bool kHostBig = true;
++#else
++const bool kHostBig = false;
++#endif
++
+ inline u16 rd16(const u8* p, bool be)
+ {
+-    return be ? (u16) (p[0] << 8 | p[1]) : (u16) (p[1] << 8 | p[0]);
++    return be || kHostBig ? (u16) (p[0] << 8 | p[1]) : (u16) (p[1] << 8 | p[0]);
+ }
+ 
+ inline u32 rd32(const u8* p, bool be)
+ {
+-    return be ? (u32) p[0] << 24 | (u32) p[1] << 16 | (u32) p[2] << 8 | p[3]
+-              : (u32) p[3] << 24 | (u32) p[2] << 16 | (u32) p[1] << 8 | p[0];
++    return be || kHostBig ? (u32) p[0] << 24 | (u32) p[1] << 16 | (u32) p[2] << 8 | p[3]
++                          : (u32) p[3] << 24 | (u32) p[2] << 16 | (u32) p[1] << 8 | p[0];
+ }
+ 
+ inline float asFloat(u32 v)
+@@ -640,8 +648,9 @@
+ long long gFrameMs, gWaitMs;
+ u32 gTimedChunks;
+ long long gIdleAt;                    // re4_idle_ns() at the last log line
+-double gFifoBytes, gFifoVertices;     // since the last log line (FIFO: written by the CPU)
+-double gListBytes;                    // display list bytes read since the last log line
++// leon360: integers (a conversion to double for each FIFO write was a load-hit-store on the Xbox 360's Xenon)
++u64 gFifoBytes, gFifoVertices;        // since the last log line (FIFO: written by the CPU)
++u64 gListBytes;                       // display list bytes read since the last log line
+ re4cpu::ThreadUse gCoreUse;           // processor time of the core thread per chunk, its kind of core
+ long long gChunkCpuAt;                // the core thread's processor time at the last chunk's end (coreCpuUs)
+ 
+@@ -676,8 +685,9 @@
+             re4_log("GX core: 600 chunks, %.1f ms each, of it %.1f ms waiting for the renderer, %.1f ms idle, "
+                     "%.0f KB FIFO, %.0f KB display lists, %.0f vertices; %s; vertices: %.0f batches in %.1f ms on "
+                     "%d more threads (with the core thread's share), %.0f draws at once",
+-                    gFrameMs / 600.0, gWaitMs / 600.0, (idle - gIdleAt) / 1e6 / 600.0, gFifoBytes / 1024.0 / 600.0,
+-                    gListBytes / 1024.0 / 600.0, gFifoVertices / 600.0, use, gJobCount / 600.0,
++                    gFrameMs / 600.0, gWaitMs / 600.0, (idle - gIdleAt) / 1e6 / 600.0,
++                    (double) gFifoBytes / 1024.0 / 600.0, (double) gListBytes / 1024.0 / 600.0,
++                    (double) gFifoVertices / 600.0, use, gJobCount / 600.0,
+                     gJobMicros.exchange(0) / 1000.0 / 600.0, gJobsOn ? gWorkers : 0, gJobInline / 600.0);
+             gJobCount = gJobInline = 0;
+             gIdleAt = idle;
+@@ -892,18 +902,108 @@
+     }
+ }
+ 
++#if defined(__powerpc__) || defined(__PPC__)
++// leon360: the block readers for PowerPC (the Xbox 360's Xenon, the qemu test host). A PowerPC has no move between its
++// integer and floating-point registers: GCC converts each integer component by storing it and loading it back into an
++// FPR, and puts each float into the vertex through a store and an integer load (memcpy) - two load-hit-stores per
++// component, each a stall of the in-order Xenon until the store has left its queue: some 16 a vertex, about 50 ms a
++// picture of 200,000 vertices. Here a block converts in two passes: first every integer component becomes the float
++// bits of 12582912 + value (0x4B400000 + value, exact for |value| < 2^22) in a buffer, by integer stores only; then
++// the floats are loaded from it, long after those stores, and (f - 12582912) * scale goes into the vertex as a float
++// store. Exact (the same bits as readBlock: value * scale, one rounding); float components are copied as integers.
++// The vertex must be 4-byte aligned (it is: chunk offsets and strides are multiples of 4), else readBlock.
++// L360_GX_VERIFY=1: each component checked against readBlock's conversion ("GX verify" lines).
++bool gVerify = [] {
++    const char* v = getenv("L360_GX_VERIFY");
++    return v && *v == '1';
++}();
++std::atomic<u32> gVerifyChecked(0), gVerifyBad(0);
++
++template <unsigned Format, unsigned Comps, bool BE>
++void readBlockPpc(u8* out, u32 stride, const u8* const* src, u32 n, float scale)
++{
++    const u32 kMost = 128;  // convertVertices' blocks (kBlock)
++    if ((((uintptr_t) out | stride) & 3) || n > kMost) {
++        readBlock<Format, Comps, BE>(out, stride, src, n, scale);
++        return;
++    }
++    const unsigned cs = Format <= 1 ? 1 : Format <= 3 ? 2 : 4;
++    if (Format >= 4) {
++        for (u32 v = 0; v < n; v++, out += stride) {
++            if (const u8* p = src[v]) {
++                u32* o = reinterpret_cast<u32*>(out);
++                for (unsigned k = 0; k < Comps; k++) {
++                    o[k] = rd32(p + 4 * k, BE);
++                }
++            }
++        }
++        return;
++    }
++    u32 bits[kMost * Comps];
++    u32* t = bits;
++    for (u32 v = 0; v < n; v++) {
++        if (const u8* p = src[v]) {
++            for (unsigned k = 0; k < Comps; k++) {
++                const u8* q = p + k * cs;
++                const int value = Format == 0 ? (int) q[0]
++                                  : Format == 1 ? (int) (signed char) q[0]
++                                  : Format == 2 ? (int) rd16(q, BE)
++                                                : (int) (short) rd16(q, BE);
++                t[k] = 0x4B400000u + (u32) value;
++            }
++            t += Comps;
++        }
++    }
++    const float* f = reinterpret_cast<const float*>(bits);
++    u8* first = out;
++    for (u32 v = 0; v < n; v++, out += stride) {
++        if (src[v]) {
++            float* o = reinterpret_cast<float*>(out);
++            for (unsigned k = 0; k < Comps; k++) {
++                o[k] = (f[k] - 12582912.0f) * scale;
++            }
++            f += Comps;
++        }
++    }
++    if (gVerify) {
++        u32 checked = 0, bad = 0;
++        out = first;
++        for (u32 v = 0; v < n; v++, out += stride) {
++            if (const u8* p = src[v]) {
++                for (unsigned k = 0; k < Comps; k++) {
++                    const float want = convert<Format, BE>(p + k * cs, scale);
++                    checked++;
++                    bad += memcmp(out + 4 * k, &want, 4) != 0;
++                }
++            }
++        }
++        const u32 before = gVerifyChecked.fetch_add(checked);
++        if (bad) {
++            gVerifyBad.fetch_add(bad);
++        }
++        if ((before >> 24) != ((before + checked) >> 24)) {
++            re4_log("GX verify: %u components checked, %u differ from readBlock", before + checked,
++                    gVerifyBad.load());
++        }
++    }
++}
++#define L360_READ_BLOCK readBlockPpc
++#else
++#define L360_READ_BLOCK readBlock
++#endif
++
+ template <unsigned Format, bool BE>
+ BlockReader blockReaderFor(unsigned comps)
+ {
+     switch (comps) {
+     case 1:
+-        return readBlock<Format, 1, BE>;
++        return L360_READ_BLOCK<Format, 1, BE>;
+     case 2:
+-        return readBlock<Format, 2, BE>;
++        return L360_READ_BLOCK<Format, 2, BE>;
+     case 3:
+-        return readBlock<Format, 3, BE>;
++        return L360_READ_BLOCK<Format, 3, BE>;
+     default:
+-        return readBlock<Format, 9, BE>;
++        return L360_READ_BLOCK<Format, 9, BE>;
+     }
+ }
+ 
+@@ -982,6 +1082,9 @@
+     // stream; arrays are host order)
+     BlockReader posBlock[2], nrmBlock[2], nrmPartBlock, texBlock[8][2];
+     BlockColor clrBlock[2][2];
++    // leon360: where each attribute starts in a vertex of the stream (convertVertices); inOk: they add up to inSize
++    u32 inPos, inNrm, inClr[2], inTex[8];
++    bool inOk;
+ };
+ 
+ void describe(u32 vat, Format& f)
+@@ -1103,6 +1206,22 @@
+         }
+     }
+     f.nrmPartBlock = blockReaderFor(f.nrmFormat, 3, false);  // one of three indexed parts (NBT3)
++    // leon360: the attributes' places in a stream vertex, in the order convertVertices reads them
++    u32 at2 = (f.pnmtx ? 1 : 0) + f.mtxCount;
++    f.inPos = at2;
++    at2 += f.posMode == 1 ? f.posBytes : indexSize(f.posMode);
++    f.inNrm = at2;
++    at2 += f.nrmMode == 1 ? f.nrmComps * f.nrmCs : f.nrmMode ? indexSize(f.nrmMode) * (f.nbt3 ? 3 : 1) : 0;
++    for (int k = 0; k < 2; k++) {
++        f.inClr[k] = at2;
++        at2 += f.clrMode[k] == 1 ? f.clrBytes[k] : indexSize(f.clrMode[k]);
++    }
++    for (u32 j = 0; j < f.texCount; j++) {
++        const u32 i = f.texList[j];
++        f.inTex[i] = at2;
++        at2 += f.texMode[i] == 1 ? f.texBytes[i] : indexSize(f.texMode[i]);
++    }
++    f.inOk = at2 == f.inSize;
+ }
+ 
+ // The vertex formats as the CP registers describe them now: worked out once
+@@ -1198,8 +1317,8 @@
+ // `out` (count * f.stride bytes, cleared here). First where each attribute of each vertex comes
+ // from and the matrix indices, then each attribute of a block at once. Returns how many vertices
+ // carry the index that skips them. Any thread (the vertex jobs).
+-u32 convertVertices(const Format& f, const DrawArrays& arrays, const u8* in, u32 count, bool be, u8* out,
+-                    VertexBlock& blk)
++u32 convertVerticesRef(const Format& f, const DrawArrays& arrays, const u8* in, u32 count, bool be, u8* out,
++                       VertexBlock& blk)
+ {
+     const Array& pos = arrays.a[0];
+     const Array& nrm = arrays.a[1];
+@@ -1305,6 +1424,179 @@
+     return skipped;
+ }
+ 
++// leon360: convertVertices with each attribute in a loop of its own over the block's vertices, from its place in the
++// stream vertex (Format::inPos ...), instead of every attribute's mode tested again for each vertex: the same bytes
++// (convertVerticesRef, the original), a third of its instructions on the Xbox 360's game and vertex threads.
++// L360_GX_VERIFY=1: every draw also through convertVerticesRef and compared ("GX verify: draws").
++std::atomic<u32> gVerifyDraws(0), gVerifyDrawsBad(0);
++
++template <bool Wide>
++inline u32 indexAt(const u8* p, bool be)
++{
++    return Wide ? rd16(p, be) : p[0];
++}
++
++// the elements of an indexed attribute: `missing` for an index outside the array (null; kZero for colours)
++template <bool Wide>
++void indexedBlock(const u8** dst, const u8* in, u32 inSize, u32 n, const Array& a, u32 bytes, bool be,
++                  const u8* missing, u32 partBytes)
++{
++    // at(): offset < limit and bytes <= limit - offset, that is offset <= limit - max(bytes, 1)
++    const u32 need = bytes ? bytes : 1;
++    if (!a.base || a.limit < need) {
++        for (u32 v = 0; v < n; v++) {
++            dst[v] = missing;
++        }
++        return;
++    }
++    const u8* const base = a.base + partBytes;
++    const u32 stride = a.stride, last = a.limit - need;
++    for (u32 v = 0; v < n; v++, in += inSize) {
++        const u32 offset = indexAt<Wide>(in, be) * stride;
++        dst[v] = offset <= last ? base + offset : missing;
++    }
++}
++
++void indexedAttribute(const u8** dst, const u8* in, u32 inSize, u32 n, u32 mode, const Array& a, u32 bytes, bool be,
++                      const u8* missing, u32 partBytes = 0)
++{
++    if (mode == 2) {
++        indexedBlock<false>(dst, in, inSize, n, a, bytes, be, missing, partBytes);
++    } else {
++        indexedBlock<true>(dst, in, inSize, n, a, bytes, be, missing, partBytes);
++    }
++}
++
++void directAttribute(const u8** dst, const u8* in, u32 inSize, u32 n)
++{
++    for (u32 v = 0; v < n; v++, in += inSize) {
++        dst[v] = in;
++    }
++}
++
++u32 convertVertices(const Format& f, const DrawArrays& arrays, const u8* in, u32 count, bool be, u8* out,
++                    VertexBlock& blk)
++{
++    if (!f.inOk) {
++        return convertVerticesRef(f, arrays, in, count, be, out, blk);
++    }
++    const u8* const in0 = in;
++    const u32 stride = f.stride, inSize = f.inSize;
++    const u32 posMode = f.posMode, nrmMode = f.nrmMode;
++    const u32 nrmBytes = f.nrmComps * f.nrmCs, nrmCs = f.nrmCs;
++    const int sb = be ? 1 : 0;
++    u32 skipped = 0;
++    memset(out, 0, (size_t) count * stride);  // what a vertex does not have stays 0
++    for (u32 done = 0; done < count;) {
++        const u32 n = count - done < kBlock ? count - done : kBlock;
++        u8* first = out + (size_t) done * stride;
++        // the matrix indices: the defaults, then those of the vertex
++        if (f.anyMatrix) {
++            const u8* q = in;
++            u8* o = first + f.offMatrix;
++            for (u32 v = 0; v < n; v++, q += inSize, o += stride) {
++                memcpy(o, f.defaults, 9);
++                const u8* m = q;
++                if (f.pnmtx) {
++                    o[0] = *m++ & 63;
++                }
++                for (u32 j = 0; j < f.mtxCount; j++) {
++                    o[1 + f.mtxList[j]] = m[j] & 63;
++                }
++            }
++        }
++        // position
++        if (posMode == 1) {
++            directAttribute(blk.pos, in + f.inPos, inSize, n);
++        } else if (posMode) {
++            const u8* q = in + f.inPos;
++            if (posMode == 2) {
++                for (u32 v = 0; v < n; v++, q += inSize) {
++                    skipped += q[0] == 0xFF;  // GX skips such a vertex; kept here (rare)
++                }
++            } else {
++                for (u32 v = 0; v < n; v++, q += inSize) {
++                    skipped += rd16(q, be) == 0xFFFF;
++                }
++            }
++            indexedAttribute(blk.pos, in + f.inPos, inSize, n, posMode, arrays.a[0], f.posBytes, be, nullptr);
++        }
++        // normal (binormal, tangent: the three one after the other from offNormal)
++        if (nrmMode == 1) {
++            directAttribute(blk.nrm[0], in + f.inNrm, inSize, n);
++        } else if (f.nbt3) {
++            const u32 ib = indexSize(nrmMode);
++            for (u32 part = 0; part < 3; part++) {
++                indexedAttribute(blk.nrm[part], in + f.inNrm + part * ib, inSize, n, nrmMode, arrays.a[1], 9 * nrmCs,
++                                 be, nullptr, part * 3 * nrmCs);
++            }
++        } else if (nrmMode) {
++            indexedAttribute(blk.nrm[0], in + f.inNrm, inSize, n, nrmMode, arrays.a[1], nrmBytes, be, nullptr);
++        }
++        for (int k = 0; k < 2; k++) {
++            if (f.clrMode[k] == 1) {
++                directAttribute(blk.clr[k], in + f.inClr[k], inSize, n);
++            } else if (f.clrMode[k]) {
++                indexedAttribute(blk.clr[k], in + f.inClr[k], inSize, n, f.clrMode[k], arrays.a[2 + k], f.clrBytes[k],
++                                 be, kZero);
++            }
++        }
++        for (u32 j = 0; j < f.texCount; j++) {
++            const u32 i = f.texList[j];
++            if (f.texMode[i] == 1) {
++                directAttribute(blk.tex[i], in + f.inTex[i], inSize, n);
++            } else {
++                indexedAttribute(blk.tex[i], in + f.inTex[i], inSize, n, f.texMode[i], arrays.a[4 + i], f.texBytes[i],
++                                 be, nullptr);
++            }
++        }
++        in += (size_t) n * inSize;
++        // direct data in the stream's byte order, array elements in host order
++        if (posMode) {
++            f.posBlock[posMode == 1 ? sb : 0](first, stride, blk.pos, n, f.posScale);
++        }
++        if (nrmMode == 1) {
++            f.nrmBlock[sb](first + f.offNormal, stride, blk.nrm[0], n, f.nrmScale);
++        } else if (f.nbt3) {
++            for (u32 part = 0; part < 3; part++) {
++                f.nrmPartBlock(first + f.offNormal + 12 * part, stride, blk.nrm[part], n, f.nrmScale);
++            }
++        } else if (nrmMode) {
++            f.nrmBlock[0](first + f.offNormal, stride, blk.nrm[0], n, f.nrmScale);
++        }
++        for (int k = 0; k < 2; k++) {
++            if (f.clrMode[k]) {
++                f.clrBlock[k][f.clrMode[k] == 1 ? sb : 0](first + f.offColor[k], stride, blk.clr[k], n);
++            }
++        }
++        for (u32 j = 0; j < f.texCount; j++) {
++            const u32 i = f.texList[j];
++            f.texBlock[i][f.texMode[i] == 1 ? sb : 0](first + f.offTex[i], stride, blk.tex[i], n, f.texScale[i]);
++        }
++        done += n;
++    }
++#if defined(__powerpc__) || defined(__PPC__)
++    if (gVerify) {
++        std::vector<u8> want((size_t) count * stride);
++        VertexBlock* scratch = new VertexBlock;
++        const u32 wantSkipped = convertVerticesRef(f, arrays, in0, count, be, want.data(), *scratch);
++        delete scratch;
++        const bool same = wantSkipped == skipped && memcmp(want.data(), out, want.size()) == 0;
++        const u32 before = gVerifyDraws.fetch_add(1);
++        if (!same) {
++            gVerifyDrawsBad.fetch_add(1);
++        }
++        if ((before + 1) % 100000 == 0) {
++            re4_log("GX verify: draws %u converted, %u differ from convertVerticesRef", before + 1,
++                    gVerifyDrawsBad.load());
++        }
++    }
++#else
++    (void) in0;
++#endif
++    return skipped;
++}
++
+ // How many indices a draw of `count` vertices with the primitive `kind` (op & 0xF8) gets.
+ size_t indexCount(u32 kind, u32 count)
+ {
+@@ -1504,6 +1796,10 @@
+ #endif
+ }
+ 
++// leon360: where vertex thread `slot` runs, when the platform says (the Xbox 360 keeps a new thread on its creator's
++// hardware thread, the game's: console/xsdk/main.cpp puts each on one of its own)
++extern "C" void l360_gx_worker_started(int slot) __attribute__((weak));
++
+ void worker()
+ {
+     pthread_setname_np(pthread_self(), "re4-gx-verts");  // in profiles (simpleperf) and crash reports
+@@ -1511,6 +1807,9 @@
+     if (slot < 8) {
+         gWorkerTids[slot].store(re4cpu::ThreadId());
+     }
++    if (l360_gx_worker_started) {
++        l360_gx_worker_started(slot);
++    }
+     VertexBlock* blk = new VertexBlock;
+     for (;;) {
+         if (runOneJob(*blk)) {
+@@ -2223,12 +2522,20 @@
+     gStats.dlBytes += size;
+     gListBytes += size;
+     bool be = true;
+-    auto host = gHostLists.find((uintptr_t) list);
+-    if (host != gHostLists.end() && host->second.size == size && hashBytes(list, size, 0) == host->second.hash) {
+-        be = false;
++    if (!kHostBig) {  // leon360: on a big-endian host host order is the stream's, and every read big-endian
++        auto host = gHostLists.find((uintptr_t) list);
++        if (host != gHostLists.end() && host->second.size == size && hashBytes(list, size, 0) == host->second.hash) {
++            be = false;
++        }
+     }
+     size_t at = 0;
+     while (at < size) {
++        // leon360: a run of NOPs (lists are padded to 32 bytes with them) stepped over here, not one command() each
++        while (list[at] == 0x00) {
++            if (++at == size) {
++                return;
++            }
++        }
+         size_t need = 0;
+         size_t used = command(list + at, size - at, &need, be, depth + 1);
+         if (used == 0) {
+@@ -2420,7 +2727,48 @@
+ 
+ // The GP's input from the FIFO: worked through as soon as a command is
+ // complete.
+-std::vector<u8> gStream;
++// leon360: the bytes the game writes come one to four at a time (re4_gx_put_*); a std::vector insert for each was
++// some 50 instructions of the Xenon's game thread, 80,000 times a picture. A plain buffer that grows.
++struct StreamBuffer {
++    u8* bytes = nullptr;
++    size_t used = 0, room = 0;
++    size_t size() const { return used; }
++    u8* data() { return bytes; }
++    u8 operator[](size_t i) const { return bytes[i]; }
++    void clear() { used = 0; }
++    void dropFront(size_t n)
++    {
++        memmove(bytes, bytes + n, used - n);
++        used -= n;
++    }
++    void append(const u8* b, size_t n)
++    {
++        if (used + n > room) {
++            size_t want = room ? room * 2 : 65536;
++            while (want < used + n) {
++                want *= 2;
++            }
++            u8* grown = (u8*) realloc(bytes, want);
++            if (!grown) {
++                abort();
++            }
++            bytes = grown;
++            room = want;
++        }
++        if (n == 4) {
++            bytes[used] = b[0];
++            bytes[used + 1] = b[1];
++            bytes[used + 2] = b[2];
++            bytes[used + 3] = b[3];
++        } else if (n == 1) {
++            bytes[used] = b[0];
++        } else {
++            memcpy(bytes + used, b, n);
++        }
++        used += n;
++    }
++};
++StreamBuffer gStream;
+ size_t gRead;
+ size_t gNeed = 1;
+ 
+@@ -2448,7 +2796,7 @@
+         gStream.clear();
+         gRead = 0;
+     } else if (gRead >= 4096) {
+-        gStream.erase(gStream.begin(), gStream.begin() + (long) gRead);
++        gStream.dropFront(gRead);
+         gRead = 0;
+     }
+ }
+@@ -2456,8 +2804,8 @@
+ void feed(const uint8_t* bytes, size_t n)
+ {
+     gStats.bytes += (u32) n;
+-    gFifoBytes += (double) n;
+-    gStream.insert(gStream.end(), bytes, bytes + n);
++    gFifoBytes += n;
++    gStream.append(bytes, n);
+     if (gStream.size() - gRead >= gNeed) {
+         drain();
+     }
+@@ -2519,6 +2867,10 @@
+ 
+ void re4_gx_host_order_list(const void* list, unsigned int size)
+ {
++    if (kHostBig) {  // leon360: big-endian host: callDisplayList reads every list big-endian, these too
++        gStats.hostLists++;
++        return;
++    }
+     HostList h;
+     h.size = size;
+     h.hash = hashBytes((const u8*) list, size, 0);

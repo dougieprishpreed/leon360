@@ -50,11 +50,28 @@ A new game to the first area, walking and turning the camera:
     L360_PAD="UP@100-3000/60 A@115-60000/60 START@130-60000/60" L360_PAD_FREE="LY+@60-420 RX+@480-540" \
     L360_STOP_AFTER_FREE=660 qemu-ppc build-host/leon360_host --data <folder> --frames 30000
 
+Checks of the GX decoder (with `RE4_GX_DRAIN=1`, so the host takes each chunk as the renderer would):
+`L360_GX_CHECK=1` logs every 300 pictures the vertices' sanity (positions, normals, whether a mesh's neighbouring
+vertices lie close together) and `L360_GX_VERIFY=1` compares the fast vertex converters with CubeEvil4's
+(`GX verify: ... 0 differ`). `RE4_GX_THREADS=2` converts on two vertex threads, as the console does.
+
 The `xsdk` profile is the console's `default.xex`. Besides the game it builds CubeEvil4's GX renderer (`RENDER` in
 `tools/build.py`, `core/render`) and links vulkan4xenon and glslang. `console/xsdk/main.cpp` runs the threads: the
 game, the picture (`core/render/l360_render.cpp`: each chunk of GX work the core finishes is drawn and shown 4:3 in
 1280 x 720), the sound (the core's 32 kHz stereo resampled to xsdk's 48 kHz frames) and the controller (the first
 connected one as GameCube controller 1).
+
+## Profiling
+
+`tools/profile` counts where the big-endian host spends its instructions, per thread and per function:
+
+    tools/profile/build_qemu.sh            # QEMU 10 with plugins and the counting plugin, in /opt/leon360-xsdk/tools-src
+    qemu-ppc -plugin libtbprof.so,out=prof/run,mark=0x<l360_profile_mark> build-host/leon360_host ...
+    tools/profile/tbprof_report.py build-host/leon360_host prof/run.0 prof/run.1 --frames 660
+
+The plugin writes its counts each time the program calls `l360_profile_mark` (when the player is free and when
+`L360_STOP_AFTER_FREE` ends the run), so the report covers gameplay alone. Counts leave out stalls (load-hit-stores,
+cache misses), which on the Xenon cost more than the instructions around them.
 
 ## The console's shaders
 
@@ -78,8 +95,8 @@ makes, as the console would: glslang, then xost from xSDK's `xenos-toolchain`. R
 |---|---|
 | `leon360.log` | the game's log, replaced at each start (written when the game waits, so the drive stays free) |
 | `default.log` | xSDK's log: a fault's report |
-| `leon360.env` | optional `KEY=VALUE` lines, CubeEvil4's `RE4_*` switches |
-| `shaders\` | vulkan4xenon's compiled shaders |
+| `leon360.env` | optional `KEY=VALUE` lines, CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`) |
+| `shaders\` | vulkan4xenon's compiled shaders; `shaders\gx`: CubeEvil4's SPIR-V and each room's programs |
 
 ## Layout
 

@@ -36,6 +36,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <atomic>
+
 #ifndef L360_COMMIT
 #define L360_COMMIT "unknown"
 #endif
@@ -44,6 +46,7 @@ extern "C" void re4_vi_vsync(long long ns);
 extern "C" void re4_add_frame_hook(void (*hook)(unsigned));
 extern "C" int l360_log_write(int fd, const char* text, int length);
 extern "C" int l360_render_start(void);
+extern "C" unsigned re4_core_room(void);  // core_bridge.cpp, patches/port/0005
 
 namespace {
 
@@ -76,6 +79,8 @@ volatile unsigned gFrame;
 volatile long long gFrameNs;
 volatile bool gGameStarted;
 unsigned gDropped;
+// the game's room at its last frame (frameHook), for the render thread's shader caches (l360_game_room)
+std::atomic<unsigned> gRoom(~0u);
 
 void writeAll(int fd, const char* p, size_t n)
 {
@@ -227,15 +232,18 @@ void frameHook(unsigned frame)
 {
     gFrame = frame;
     gFrameNs = monoNs();
+    gRoom.store(re4_core_room(), std::memory_order_relaxed);
     if (frame % 1800 == 0 && frame > 0) {
         re4_log("leon360: frame %u", frame);
     }
 }
 
-// the GameCube's video interrupt at 59.94 Hz (no picture yet: a clock stands in for the display's)
+// the GameCube's video interrupt at 59.94 Hz (no picture yet: a clock stands in for the display's). Above the other
+// threads of its hardware thread (a vertex thread works there: l360_gx_worker_started), so each retrace is on time.
 void* vsyncThread(void*)
 {
     xsdk_thread_move(1);
+    xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 8, 0);
     const double period = 1e9 * 1001.0 / 60000.0;
     const long long t0 = monoNs();
     for (long long k = 1;; k++) {
@@ -365,6 +373,25 @@ void* gameThread(void*)
 
 }  // namespace
 
+// The room the game was in at its last frame (stage << 8 | room, ~0 before the first): l360_render.cpp's shader caches
+// keep each room's programs and make them ahead of their first draw at the next visit.
+extern "C" unsigned l360_game_room(void)
+{
+    return gRoom.load(std::memory_order_relaxed);
+}
+
+// The GX decoder's vertex threads (gx_decode.cpp; patches/port/0005): the console keeps a new thread on its creator's
+// hardware thread, which for these is the game's, so each moves to one of its own: the first core's two (this file's
+// main thread only waits there; the log and the video clock wake briefly), then the game core's second. The game
+// thread hands them the vertices of its draws in batches and converts with them when it has to wait.
+extern "C" void l360_gx_worker_started(int slot)
+{
+    static const uint32_t kHardwareThread[] = {0, 1, 3};
+    const uint32_t hw = kHardwareThread[(unsigned) slot % 3];
+    xsdk_thread_move(hw);
+    re4_log("leon360: vertex thread %d on hardware thread %u", slot + 1, (unsigned) hw);
+}
+
 // log.cpp's file writes (patches/port/0003): held until the log thread writes them. Before the game's first frame
 // they are written at once (a start that stops early still leaves its lines).
 extern "C" int l360_log_write(int fd, const char* text, int length)
@@ -397,6 +424,13 @@ int main()
     re4_log("leon360 %s: Xbox 360 (xSDK), hardware thread %u; main memory at 0x%08X", L360_COMMIT,
             (unsigned) xsdk_thread_hardware_thread(), (unsigned) RE4_MEM1_ADDR);
     readEnvironment();
+    // two vertex threads, on the first core (l360_gx_worker_started); leon360.env may say otherwise
+    setenv("RE4_GX_THREADS", "2", 0);
+    // CubeEvil4's frame skip "as needed" (cpu_skip.cpp): while the player plays, a picture is left out once the game
+    // is a whole frame behind, so the game keeps its speed when a frame runs late; and its line every 300 frames of
+    // play (game frames and pictures a second, the time between pictures). RE4_CPU_SKIP=0 in leon360.env: off.
+    setenv("RE4_CPU_SKIP", "2", 0);
+    setenv("RE4_CPU_SKIP_STATS", "1", 0);
     re4_set_data_dir("game:");
     l360_modules_init();
     re4_add_frame_hook(frameHook);

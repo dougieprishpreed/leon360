@@ -66,8 +66,12 @@ The image end must stay below 0x8BBD0000 (largest end known to start on hardware
 - Video: retraces from a 59.94 Hz clock (the display's own vsync is a later step), GX chunks to the render thread.
 - Renderer (done, untested on hardware): CubeEvil4's GX core and Vulkan back end on vulkan4xenon (patch 0004: the
   display's surface through VK_KHR_display, the loader linked in, float-only shaders for xost, the matrix indices as
-  bytes). Shaders are compiled on the console the first time and cached in `game:\shaders`; a prebuilt bundle for the
-  TEV set (vulkan4xenon's `v4x_shader_bundle`) would take that first-time stutter away.
+  bytes). A program's shaders are compiled on the console the first time (glslang, then xost) and both results kept
+  on the USB: the Xenos microcode by vulkan4xenon (`game:\shaders\xsc-...`), the SPIR-V by CubeEvil4's program cache
+  (`game:\shaders\gx\vk-spirv.bin`), so later runs skip both compilers. The program cache also lists the programs
+  each room drew with (`room-NNN.keys`); at the next visit `Prewarm` makes them while the render thread waits for the
+  game, before their first draw. A prebuilt bundle for the TEV set (vulkan4xenon's `v4x_shader_bundle`) would take the
+  first run's stutter away too.
 - Sound (done, untested on hardware): the core's 32 kHz stereo, resampled to xsdk's 48 kHz frames on a thread of its
   own.
 - Pads (done, untested on hardware): XamInputGetState -> the GameCube pad (A/B/X/Y, triggers, sticks, Z on RB/Back),
@@ -75,12 +79,49 @@ The image end must stay below 0x8BBD0000 (largest end known to start on hardware
   which drives a new game into the first area through them.
 - Memory card: a card image on the USB next to the XEX.
 
+## Speed on the console
+
+The game thread carries the game and CubeEvil4's GX decoder, which turns the game's FIFO and display lists into the
+renderer's chunks. Counted under QEMU with `tools/profile` (instructions a game frame, the player free in r100, about
+200,000 vertices and 17,500 GXBegins a frame merged into about 500 draws):
+
+| Build | Game thread | Each vertex thread |
+|---|---|---|
+| boot test 3, no vertex threads | 119 M | - |
+| converters without load-hit-stores, no vertex threads | 109 M | - |
+| a loop per attribute, no vertex threads | 99 M | - |
+| the same with the console's two vertex threads | 59 M | 22 M |
+
+Instruction counts leave out the Xenon's stalls, which is where the converters' first change pays most: GCC turned
+each integer component into `lhbrx`, a store and a load to reach a float register (two load-hit-stores, ~16 ns each,
+about 16 a vertex). The fast readers (patch 0005, `readBlockPpc`) first store each integer as the float bits of
+`12582912 + value` (0x4B400000 + value) and then load those as floats and subtract: exact, no GPR-to-FPR moves.
+
+Patch 0005 also:
+- reads the decoder's "host order" data big-endian on a big-endian host. The vertex arrays, the matrices and the
+  port's own display lists are in host order; read little-endian on the 360 they scattered the 3D geometry (boot
+  tests 1 to 3);
+- converts a block of vertices one attribute at a time from offsets worked out with the vertex format, the array
+  bounds checked once per block (`convertVertices`; the original stays as `convertVerticesRef`);
+- leaves out the hash of each effect display list on a big-endian host (it only decided the byte order) and steps
+  over display lists' NOP padding without a command each;
+- gives the decoder's vertex threads a hook (`l360_gx_worker_started`): the console puts its two on the first core's
+  hardware threads (0 and 1), the game alone on the second core (2), the renderer on 4, sound and controller on 5.
+
+`console/xsdk/main.cpp` turns on CubeEvil4's frame skip "as needed" (`RE4_CPU_SKIP=2`): while the player plays, a
+picture is left out when the game is a whole frame behind, so the game keeps its speed; its line every 300 frames
+(`RE4_CPU_SKIP_STATS=1`) gives the game frames and the pictures a second. The render thread logs every 900 pictures
+its time drawing, presenting and waiting for the game, the shaders compiled, and CubeEvil4's Vulkan line.
+
 ## Tests before a console build
 
 - Big-endian host: the same core built with `powerpc-linux-gnu` GCC, run headless under qemu-ppc with scripted
   pads, logs and GX chunk dumps (boot, title, first room, a save, a movie). Boot test 3 (2026-12-17): title -> New
   Game -> the opening movie and events -> free in r100 at frame 806; the held stick moves the camera 15,700 units in
   12 s, the right stick turns it; sound through the console's resampler throughout; no errors.
+- The GX decoder's output on the host (`L360_GX_CHECK=1`, `L360_GX_VERIFY=1`): in r100, 91.9 % of meshes of 32+
+  vertices are coherent (0.102 step against box; 3.1 % before the byte order fix); the fast converters and the
+  per-attribute conversion give the same bytes as CubeEvil4's for every component and every draw checked.
 - Renderer replay of the dumped chunks on the PC.
 
 ## The disc image
