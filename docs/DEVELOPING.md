@@ -15,15 +15,16 @@ repository: the build takes it from your CubeEvil4 checkout and changes it with 
 
 ## Steps
 
-1. `console/xsdk/deps.sh` makes leon360's own xSDK checkout (`/opt/leon360-xsdk/deps/xsdk`) with
-   `console/xsdk/patches` applied, and builds its libraries.
+1. `console/xsdk/deps.sh` makes leon360's own checkouts of xSDK, vulkan4xenon and glslang-xenon in
+   `/opt/leon360-xsdk/deps`, at the commits `deps.txt` names, with `console/xsdk/patches` applied, and builds their
+   libraries (glslang through `console/xsdk/glslang/CMakeLists.txt`, for the console: shaders are compiled there).
 2. `tools/prepare.py --ce4 <CubeEvil4> --out /opt/leon360-xsdk/work/prep` prepares the sources:
    - CubeEvil4's `port/tools/whole_prepare.py` writes the game tree with CubeEvil4's patches, except the ones that
      only hold on little-endian hosts (`SKIP_CE4`);
    - leon360's rules move the game's fixed GameCube addresses into the Xbox 360's address space (`RE4_GC`,
      `RE4_PHYS`) and add a few explicit returns;
    - CubeEvil4's runtime is copied and `patches/port/*.patch` are applied to it (CubeEvil4's GPL code: MEM1 in the
-     program image, reading the disc image, the xSDK platform).
+     program image, reading the disc image, the xSDK platform, and 0004 its Vulkan renderer on vulkan4xenon).
 3. `tools/build.py --profile host|xsdk --stage all` compiles every module and links them statically
    (`tools/link_modules.py`): the 114 game modules CubeEvil4 loads as shared libraries become one program.
 
@@ -33,6 +34,37 @@ address layout as the console:
     L360_LOG=run.log qemu-ppc build-host/leon360_host --data <folder with the .iso> --frames 3000
 
 `RE4_PAD_SCRIPT` drives the pads (`"START@300 A@400-3000/40"`), `L360_AUDIO_OUT=out.wav` records the sound.
+
+The `xsdk` profile is the console's `default.xex`. Besides the game it builds CubeEvil4's GX renderer (`RENDER` in
+`tools/build.py`, `core/render`) and links vulkan4xenon and glslang. `console/xsdk/main.cpp` runs the threads: the
+game, the picture (`core/render/l360_render.cpp`: each chunk of GX work the core finishes is drawn and shown 4:3 in
+1280 x 720), the sound (the core's 32 kHz stereo resampled to xsdk's 48 kHz frames) and the controller (the first
+connected one as GameCube controller 1).
+
+## The console's shaders
+
+xost, the shader compiler vulkan4xenon runs on the console, takes floats alone: no integer arithmetic on the GPU,
+no bitwise operations, no `texelFetch`, no helper function with an `if`. CubeEvil4's GX shaders compute the TEV in
+integers, so patch 0004 adds a second generator (`GxVertexShaderXenos`, `GxFragmentShaderXenos`, built with
+`LEON360_FLOAT_TEV`) that does the same arithmetic in floats holding whole numbers: a shift is a multiplication by
+a power of two and a floor, a mask a `mod`, the 8-bit wrap `mod 256`. The CPU hands the shaders floats too: the pixel
+block's integers and shifts (as the powers of two they divide by), the draw's matrix indices, and the vertices'
+matrix indices as bytes (`R8G8B8A8_USCALED`). The fixed programs every picture needs (the EFB copy, the palette, the
+depth peek) have float versions in `gx_fixed_shaders.h`.
+
+`tools/shader_check.py` compiles every shader CubeEvil4's key list (`gx-programs.keys`, a whole run of the game)
+makes, as the console would: glslang, then xost from xSDK's `xenos-toolchain`. Run it after changing the generator:
+
+    python3 tools/shader_check.py --prep /opt/leon360-xsdk/work/prep
+
+## On the console
+
+| File | What |
+|---|---|
+| `leon360.log` | the game's log, replaced at each start (written when the game waits, so the drive stays free) |
+| `default.log` | xSDK's log: a fault's report |
+| `leon360.env` | optional `KEY=VALUE` lines, CubeEvil4's `RE4_*` switches |
+| `shaders\` | vulkan4xenon's compiled shaders |
 
 ## Layout
 

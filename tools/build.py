@@ -22,6 +22,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 XSDK_TOOLCHAIN = "/opt/ctr360-xsdk/toolchain/bin/powerpc-xsdk-elf-"
 XSDK = os.environ.get("XSDK", "/opt/leon360-xsdk/deps/xsdk")
+V4X = os.environ.get("V4X", "/opt/leon360-xsdk/deps/vulkan4xenon")
+GLSLANG = os.environ.get("GLSLANG", "/opt/leon360-xsdk/deps/glslang")
+# CubeEvil4's GX renderer (port/android-decomp/app/src/main/cpp), its Vulkan side, on the console through vulkan4xenon
+RENDER = ["gx_core", "gx_renderer", "gx_texture", "gx_vk", "gx_vk_shader", "gx_gl_shader", "vk_api", "vk_context",
+          "vk_memory", "vk_shader", "tex_pack", "word_sharpen"]
 
 # CubeEvil4's unit lists (port/whole/CMakeLists.txt at the pinned commit)
 PLATFORM = ["aram", "byte_order", "card_files", "dolphin_os", "dvd", "game_window", "gci", "gx_fifo", "gx_decode",
@@ -214,6 +219,21 @@ def main() -> int:
                  "-I", str(prep / "port" / "whole" / "runtime"), "-I", str(ROOT / "core" / "include"),
                  "-include", str(ROOT / "core" / "include" / "leon360_port.h")]
         extra.append(("leon360", src, Path("obj") / "leon360" / "core" / (src.name + ".o"), lang, flags))
+    if args.profile == "xsdk":
+        # the GX renderer: CubeEvil4's GxCore with its Vulkan renderer (gx_vk.cpp) on vulkan4xenon, GLSL compiled on
+        # the console by glslang; leon360's glue in core/render
+        cpp = prep / "port" / "android-decomp" / "app" / "src" / "main" / "cpp"
+        texpack = prep / "port" / "tools" / "texpack"
+        rflags = ["-O2", "-g1", *prof.arch, *prof.defines, *prof.system, "-std=gnu++17", "-w", "-DRE4_GX_VULKAN=1", "-DLEON360_FLOAT_TEV=1",
+                  "-I", str(cpp), "-I", str(texpack),
+                  "-I", str(prep / "port" / "whole" / "runtime"), "-isystem", f"{V4X}/include",
+                  "-isystem", f"{V4X}/third_party/vulkan-headers/include", "-isystem", GLSLANG,
+                  "-isystem", f"{GLSLANG}/build-xsdk/include"]
+        for name in RENDER:
+            extra.append(("render", cpp / f"{name}.cpp", Path("obj") / "render" / f"{name}.o", "c++", rflags))
+        extra.append(("render", texpack / "etc2.cpp", Path("obj") / "render" / "etc2.o", "c++", rflags))
+        for src in sorted((ROOT / "core" / "render").glob("*.cpp")):
+            extra.append(("render", src, Path("obj") / "render" / f"l360_{src.stem}.o", "c++", rflags))
     # the program's entry: host/ (the qemu test driver) or console/xsdk/ (the Xbox 360)
     entry_dir = ROOT / "host" if args.profile == "host" else ROOT / "console" / "xsdk"
     if entry_dir.is_dir():

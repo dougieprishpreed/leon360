@@ -166,7 +166,7 @@ def copy_port(ce4: Path, out: Path) -> int:
         shutil.rmtree(port)
     # (port/android-decomp/app/src/main/cpp: the GX renderer the console uses, and headers the runtime includes)
     for rel in ("port/whole/runtime", "port/whole/include", "port/whole/host", "port/whole/data", "port/src",
-                "port/include", "port/android-decomp/app/src/main/cpp"):
+                "port/include", "port/android-decomp/app/src/main/cpp", "port/tools/texpack"):
         src = ce4 / rel
         if src.exists():
             shutil.copytree(src, out / rel)

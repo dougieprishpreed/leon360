@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-from build import XSDK, XSDK_TOOLCHAIN, Profile  # noqa: E402
+from build import GLSLANG, V4X, XSDK, XSDK_TOOLCHAIN, Profile  # noqa: E402
 
 GAME_LIB = ["main", "gamehooks", "glue", "cri", "card"]
 NEW_NAMES = ["_Znwj", "_Znaj", "_ZdlPv", "_ZdaPv"]
@@ -254,7 +254,10 @@ class Linker:
             text = text.replace(jit_end, jit_end + "\tPROVIDE(_end = .);\n")
             write_if_changed(script, text)
             return [XSDK_TOOLCHAIN + "g++", *self.prof.arch, "-static", "-nostdlib", "-T", str(script), "-o", str(exe),
-                    f"@{rsp}", f"-Wl,-Map={exe}.map", "-Wl,--start-group", "-lstdc++", f"{XSDK}/build/libxsdk.a", "-lc",
+                    f"@{rsp}", f"-Wl,-Map={exe}.map", "-Wl,--start-group", f"{V4X}/build/libvulkan4xenon.a",
+                    f"{GLSLANG}/build-xsdk/glslang/glslang/libglslang.a",
+                    f"{GLSLANG}/build-xsdk/glslang/glslang/libglslang-default-resource-limits.a",
+                    "-lstdc++", f"{XSDK}/build/libxsdk.a", "-lc",
                     "-lm", "-lgcc", "-Wl,--end-group"]
         return [*self.prof.cxx, "-static", "-no-pie", "-o", str(exe), f"@{rsp}", "-Wl,-Ttext-segment=0x82000000",
                 f"-Wl,--section-start=.l360_mem1=0x{MEM1_ADDR:08x}", f"-Wl,-Tbss=0x{BSS_ADDR:08x}", f"-Wl,-Map={exe}.map", "-lpthread", "-lm", "-latomic"]

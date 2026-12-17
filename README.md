@@ -8,7 +8,9 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, not yet playable on the console.** The port builds for big-endian PowerPC and starts under QEMU. It reads your disc image, loads the start-up files and runs the boot sequence up to the memory card check, but draws nothing yet. The Xbox 360 build (xSDK, with vulkan4xenon for the GPU) is the next step. Discs 2 and 3 come once disc 1 is playable.
+**Early: disc 1 only, not yet tried on a console.** The Xbox 360 build now has the picture (CubeEvil4's renderer on vulkan4xenon), the sound and the controller, and it builds and links, but nobody has played it on the hardware yet: expect it not to work the first time. Discs 2 and 3 come once disc 1 is playable.
+
+The first time each graphics effect appears it is compiled on the console, which shows as a short stutter. The results are kept in a `shaders` folder next to `default.xex`, so it happens once.
 
 ## What you need
 
@@ -21,6 +23,23 @@ Nothing from the game is included here. You build the console program yourself, 
 Make a folder on the console's drive (for example `Apps\leon360`) and put `default.xex` and your disc 1 `.iso` in it. The `.iso` can have any name: leon360 finds it by its contents. Start `default.xex` from your dashboard.
 
 Nothing is converted or extracted: the console reads the disc image as it is.
+
+## Controls
+
+The Xbox 360 controller stands in for the GameCube controller, each button in the GameCube button's place:
+
+| Xbox 360 | GameCube |
+|---|---|
+| A, B, X, Y | A, B, X, Y |
+| Start | Start |
+| D-pad | D-pad |
+| Left stick | Control stick |
+| Right stick | C stick |
+| Left trigger, left bumper | L |
+| Right trigger | R |
+| Right bumper, Back | Z |
+
+The controller rumbles when the game's would.
 
 ## Acknowledgements
 

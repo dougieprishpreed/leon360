@@ -1,0 +1,943 @@
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_core.cpp b/port/android-decomp/app/src/main/cpp/gx_core.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_core.cpp	2026-12-16 23:40:43.610379100 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_core.cpp	2026-12-16 23:40:59.964935600 -0500
+@@ -13,7 +13,11 @@
+ #include <cstdio>
+ #include <cstdlib>
+ 
++#ifdef LEON360_XSDK
++#include <pthread.h>
++#else
+ #include <sys/syscall.h>
++#endif
+ #include <unistd.h>
+ 
+ namespace re4gx {
+@@ -25,7 +29,12 @@
+ 
+ std::string TempName(const std::string &path) {
+   char tail[32];
++#ifdef LEON360_XSDK
++  // (leon360) the Xbox 360's xSDK has no gettid: the thread's pthread id tells the writers apart as well
++  std::snprintf(tail, sizeof(tail), ".part%lu", static_cast<unsigned long>(pthread_self()));
++#else
+   std::snprintf(tail, sizeof(tail), ".part%ld", static_cast<long>(syscall(SYS_gettid)));
++#endif
+   return path + tail;
+ }
+ 
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h b/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h
+--- a/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h	2026-12-16 23:40:43.456577500 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h	2026-12-16 23:52:35.483118600 -0500
+@@ -29,6 +29,7 @@
+ // and bright tones than 1.2.10, the bright parts burn out far less than until 1.2.10. Only on the bright side (g > 1;
+ // the project owner: "Nur Helle Seite.", 11.12.2026): the darker settings keep 1.2.10's curve, white stays white. The
+ // middle (64) unchanged.
++#ifndef LEON360_FLOAT_TEV
+ constexpr char kCopyFs[] =
+     "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+     "uniform sampler2D src;\nuniform int mode;\nuniform vec4 rect;\nuniform vec2 size;\nuniform int halfScale;\n"
+@@ -82,8 +83,65 @@
+     "  else if (mode == 15) o = vec4(zm, zm, zm, zh);\n"
+     "  else o = vec4(zh, zm, zl, 1.0);\n"
+     "}\n";
++#else
++// (leon360) the Xbox 360's copy: floats alone, no helper with an if (xost, vulkan4xenon), every arm worked out and
++// picked by selects, so nothing on an arm left out may be infinite or NaN (the gain's divisions and powers kept
++// finite); the box filter's 2x2 alone (the EFB at the GameCube's scale, where `box` stays 0.5)
++constexpr char kCopyFs[] =
++    "#version 300 es\nprecision highp float;\n"
++    "uniform sampler2D src;\nuniform float mode;\nuniform vec4 rect;\nuniform vec2 size;\nuniform float halfScale;\n"
++    "uniform float gain;\nuniform vec2 limitY;\nuniform vec3 taps;\nuniform float lineStep;\nuniform float box;\n"
++    "in vec2 vUv;\nout vec4 o;\n"
++    "vec4 fetch(vec2 p) { return texture(src, p / size); }\n"
++    "vec3 bright(vec3 c, float g) {\n"
++    "  vec3 p = 1.0 - pow(max(1.0 - c, vec3(0.0)), vec3(g));\n"
++    "  vec3 q = 0.5 * p + 0.5 * min(c * g, vec3(1.0));\n"
++    "  return g > 1.0 ? q : p;\n"
++    "}\n"
++    "vec4 boxed(vec2 p) {\n"
++    "  vec4 one = fetch(p);\n"
++    "  vec4 four = 0.25 * (fetch(p + vec2(-0.5, -0.5)) + fetch(p + vec2(0.5, -0.5)) + fetch(p + vec2(-0.5, 0.5)) + "
++    "fetch(p + vec2(0.5, 0.5)));\n"
++    "  return halfScale > 0.5 ? four : one;\n"
++    "}\n"
++    "void main() {\n"
++    "  vec2 p = rect.xy + vUv * rect.zw;\n"
++    "  p.y = clamp(p.y, limitY.x + 1.0, limitY.y - 1.0);\n"
++    "  vec4 c = boxed(p);\n"
++    "  float ya = max(p.y - lineStep, limitY.x + 1.0), yb = min(p.y + lineStep, limitY.y - 1.0);\n"
++    "  vec3 t = taps.x * boxed(vec2(p.x, ya)).rgb + taps.y * c.rgb + taps.z * boxed(vec2(p.x, yb)).rgb;\n"
++    "  float g = max(-gain, 0.001);\n"
++    "  vec3 tb = bright(t / g, g), cb = bright(c.rgb, g);\n"
++    "  vec3 filtered = gain < 0.0 ? tb : min(t, vec3(1.0));\n"
++    "  vec3 scaled = gain < 0.0 ? cb : min(c.rgb * gain, vec3(1.0));\n"
++    "  vec3 plain = mode < 11.5 ? scaled : c.rgb;\n"
++    "  c.rgb = taps.y >= 0.0 ? filtered : plain;\n"
++    "  float y = clamp(0.257 * c.r + 0.504 * c.g + 0.098 * c.b + 16.0 / 255.0, 0.0, 1.0);\n"
++    "  float z = floor(clamp(c.r, 0.0, 1.0) * 16777215.0);\n"
++    "  float zh = floor(z / 65536.0) / 255.0, zm = mod(floor(z / 256.0), 256.0) / 255.0, zl = mod(z, 256.0) / 255.0;\n"
++    "  if (mode < 0.5) o = c;\n"
++    "  else if (mode < 1.5) o = vec4(floor(c.rgb * vec3(31.0, 63.0, 31.0) + 0.5) / vec3(31.0, 63.0, 31.0), 1.0);\n"
++    "  else if (mode < 2.5) o = c.a >= 0.999 ? vec4(floor(c.rgb * 31.0 + 0.5) / 31.0, 1.0) : "
++    "vec4(floor(c * vec4(15.0, 15.0, 15.0, 7.0) + 0.5) / vec4(15.0, 15.0, 15.0, 7.0));\n"
++    "  else if (mode < 3.5) o = vec4(y);\n"
++    "  else if (mode < 4.5) o = vec4(y, y, y, c.a);\n"
++    "  else if (mode < 5.5) o = vec4(c.r);\n"
++    "  else if (mode < 6.5) o = vec4(c.g);\n"
++    "  else if (mode < 7.5) o = vec4(c.b);\n"
++    "  else if (mode < 8.5) o = vec4(c.a);\n"
++    "  else if (mode < 9.5) o = vec4(c.g, c.g, c.g, c.r);\n"
++    "  else if (mode < 10.5) o = vec4(c.b, c.b, c.b, c.g);\n"
++    "  else if (mode < 11.5) o = vec4(c.r, c.r, c.r, c.a);\n"
++    "  else if (mode < 12.5) o = vec4(zh);\n"
++    "  else if (mode < 13.5) o = vec4(zm);\n"
++    "  else if (mode < 14.5) o = vec4(zl);\n"
++    "  else if (mode < 15.5) o = vec4(zm, zm, zm, zh);\n"
++    "  else o = vec4(zh, zm, zl, 1.0);\n"
++    "}\n";
++#endif
+ // a copy read through a palette: the copy's value (one channel: .r; two
+ // channels: .a high byte, .r low byte) indexes the palette texture
++#ifndef LEON360_FLOAT_TEV
+ constexpr char kPaletteFs[] =
+     "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+     "uniform sampler2D src;\nuniform sampler2D pal;\nuniform vec2 palSize;\nuniform int kind;\nuniform int "
+@@ -97,6 +155,24 @@
+     "  int w = int(palSize.x);\n"
+     "  o = texelFetch(pal, ivec2(index % w, index / w), 0);\n"
+     "}\n";
++#else
++// (leon360) the palette read in floats: the index's bytes by floor and mod, the palette's texel by a nearest sample at
++// its centre (xost has no texelFetch)
++constexpr char kPaletteFs[] =
++    "#version 300 es\nprecision highp float;\n"
++    "uniform sampler2D src;\nuniform sampler2D pal;\nuniform vec2 palSize;\nuniform float kind;\nuniform float "
++    "format;\n"
++    "in vec2 vUv;\nout vec4 o;\n"
++    "void main() {\n"
++    "  vec4 c = texture(src, vUv);\n"
++    "  float lo = floor(c.r * 255.0 + 0.5), hi = floor(c.a * 255.0 + 0.5);\n"
++    "  float index = kind > 1.5 && kind < 2.5 ? mod(hi * 256.0 + lo, 16384.0) : lo;\n"
++    "  index = format > 7.5 && format < 8.5 ? floor(index / 16.0) : index;\n"
++    "  float row = floor((index + 0.5) / palSize.x);\n"
++    "  float col = index - row * palSize.x;\n"
++    "  o = texture(pal, (vec2(col, row) + 0.5) / palSize);\n"
++    "}\n";
++#endif
+ // rows: XFB texture rows shown (offset, span; 0..1), row 0 at the top
+ constexpr char kPresentFs[] = "#version 300 es\nprecision highp float;\n"
+                                  "uniform sampler2D src;\nuniform vec2 rows;\nin vec2 vUv;\nout vec4 o;\n"
+@@ -167,6 +243,7 @@
+ // (a 0: a cell is the 24-bit value). Until 06.11.2026 the depth at one point of the block: a lantern swinging just
+ // behind the edge of Leon's head in r102 peeked a cell that saw the wall behind him, its glow (esp09/esp0e) shone
+ // through his head (user report with GX series, 4x). Nearest: anything in front within the cell hides the glow.
++#ifndef LEON360_FLOAT_TEV
+ constexpr char kPeekFs[] =
+     "#version 300 es\nprecision highp float;\nprecision highp int;\n"
+     "uniform highp sampler2D depths;\nuniform vec2 size;\nuniform float scale;\nout vec4 o;\n"
+@@ -177,6 +254,19 @@
+     "  uint z = min(uint(d * 16777215.0 + 0.5), 16777215u);\n"
+     "  o = vec4(float(z & 255u), float((z >> 8) & 255u), float((z >> 16) & 255u), 0.0) / 255.0;\n"
+     "}\n";
++#else
++// (leon360) the peek in floats: the depth texel's centre sampled (nearest), its 24 bits split by floor and mod
++constexpr char kPeekFs[] =
++    "#version 300 es\nprecision highp float;\n"
++    "uniform highp sampler2D depths;\nuniform vec2 size;\nuniform float scale;\nout vec4 o;\n"
++    "float at(vec2 p) { return texture(depths, (floor(min(p * scale, size - 1.0)) + 0.5) / (size * scale)).r; }\n"
++    "void main() {\n"
++    "  vec2 c = floor(gl_FragCoord.xy) * 2.0;\n"
++    "  float d = min(min(at(c + vec2(0.5, 0.5)), at(c + vec2(1.5, 0.5))), min(at(c + vec2(0.5, 1.5)), at(c + vec2(1.5, 1.5))));\n"
++    "  float z = min(floor(d * 16777215.0 + 0.5), 16777215.0);\n"
++    "  o = vec4(mod(z, 256.0), mod(floor(z / 256.0), 256.0), floor(z / 65536.0), 0.0) / 255.0;\n"
++    "}\n";
++#endif
+ 
+ // The display copy's filters (moved here unchanged from GlRenderer::MakeFxaa, MakeSharpen and MakePsx,
+ // for the Vulkan renderer too, 08.11.2026)
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp b/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp	2026-12-16 23:40:43.118575700 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp	2026-12-16 23:49:33.977742900 -0500
+@@ -123,6 +123,9 @@
+ } // namespace
+ 
+ std::string GxVertexShader(const ShaderKey &k) {
++#ifdef LEON360_FLOAT_TEV
++  return GxVertexShaderXenos(k);
++#endif
+   std::string out = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+   out += kUniformBlocks;
+   out += "uniform uvec3 uMtx;\n";
+@@ -486,6 +489,9 @@
+ void GxSetSoftAlpha(bool on) { gSoftAlpha.store(on); }
+ 
+ std::string GxFragmentShader(const ShaderKey &k) {
++#ifdef LEON360_FLOAT_TEV
++  return GxFragmentShaderXenos(k);
++#endif
+   std::string out = "#version 300 es\nprecision highp float;\nprecision highp int;\n";
+   out += kPixelBlock;
+   const bool psx = (k.centroid & 2) && !k.orthographic;  // as in GxVertexShader
+@@ -780,6 +786,475 @@
+   return out;
+ }
+ 
++#ifdef LEON360_FLOAT_TEV
++// (leon360) The GX shaders for the Xbox 360, whose shader compiler (xost, through vulkan4xenon) has no integers on the
++// GPU and no bitwise operations: the arithmetic of GxVertexShader and GxFragmentShader (kTevMathShift) with each
++// integer a float holding the same whole number (all of them below 2^24, so exact). A shift right is the floor of a
++// multiplication by a power of two (an arithmetic shift floors too), a shift left a multiplication, a mask of low bits
++// a mod, of high bits a floor and multiplication, the wrap to 8 bits mod 256. The powers of two of the indirect scales
++// and matrices and of the fog's shift come from the CPU (the pixel block as the Vulkan renderer uploads it,
++// gx_vk.cpp XenosPixelBlock). gl_FragCoord.z, which xost refuses, comes from the vertex as vDepth. Left out, as the
++// console build never switches them on: MSAA's soft alpha test, the PSone demake, merged draws and RE4_GX_TEV_TEST.
++namespace {
++
++// matrix index n (0 the position matrix, 1..8 texture matrices 0..7): the vertex's bytes (aMtxA/B, R8G8B8A8_USCALED)
++// or the draw's defaults (uMtxA/B/C); texture matrix 7 always the draw's, which no vertex attribute is left for
++std::string XenosMtx(const ShaderKey &k, unsigned n) {
++  const bool vertex = Has(k, 1u << 12);
++  std::string s = n < 4 ? (vertex ? "aMtxA" : "uMtxA") : n < 8 ? (vertex ? "aMtxB" : "uMtxB") : "uMtxC";
++  s += '.';
++  // a vertex's words in the CPU's byte order, which R8G8B8A8 reads byte by byte: on the big-endian console the low
++  // byte (the first index of the word) is the last component; the draw's are pushed in the indices' order
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++  const char *order = vertex && n < 8 ? "wzyx" : "xyzw";
++#else
++  const char *order = "xyzw";
++#endif
++  s += order[n < 8 ? n & 3 : 0];
++  return "mod(" + s + ", 64.0)";
++}
++
++const char *kColorInX[16] = {"prev.rgb",    "prev.aaa",    "c0.rgb",       "c0.aaa",      "c1.rgb",     "c1.aaa",
++                             "c2.rgb",      "c2.aaa",      "textemp.rgb",  "textemp.aaa", "rastemp.rgb", "rastemp.aaa",
++                             "vec3(255.0)", "vec3(128.0)", "konsttemp.rgb", "vec3(0.0)"};
++const char *kAlphaInX[8] = {"prev.a", "c0.a", "c1.a", "c2.a", "textemp.a", "rastemp.a", "konsttemp.a", "0.0"};
++const char *kKonstConstX[8] = {"255.0", "223.0", "191.0", "159.0", "128.0", "96.0", "64.0", "32.0"};
++
++std::string KonstColorX(unsigned sel) {
++  if (sel < 8)
++    return std::string("vec3(") + kKonstConstX[sel] + ")";
++  if (sel >= 0x0C && sel <= 0x0F)
++    return "konst[" + std::to_string(sel - 0x0C) + "].rgb";
++  if (sel >= 0x10)
++    return "konst[" + std::to_string(sel & 3) + "]." + std::string(3, kChannel[(sel - 0x10) >> 2]);
++  return "vec3(0.0)";
++}
++
++std::string KonstAlphaX(unsigned sel) {
++  if (sel < 8)
++    return kKonstConstX[sel];
++  if (sel >= 0x10)
++    return "konst[" + std::to_string(sel & 3) + "]." + std::string(1, kChannel[(sel - 0x10) >> 2]);
++  return "0.0";
++}
++
++// a TEV input: the registers (inputs 0-7 of colour, 0-3 of alpha) wrap to 8 bits as GxFragmentShader's "& 255"; the
++// others lie in 0..255 already
++std::string WrapIn(const char *in, bool reg) { return reg ? std::string("w8(") + in + ")" : std::string(in); }
++
++// Regular() of kTevMathShift in floats: (d + bias) op lerp(a, b, c), scaled, with the hardware's rounding
++std::string RegularX(const char *comp, unsigned bias, unsigned op, unsigned scale) {
++  static const char *biasStr[4] = {"", " + 128.0", " - 128.0", ""};
++  static const char *times[4] = {"", " * 2.0", " * 4.0", ""};
++  const std::string c = comp;
++  const std::string d = "((tevin_d." + c + biasStr[bias] + ")" + times[scale] + ")";
++  const std::string a = "tevin_a." + c, diff = "(tevin_b." + c + " - tevin_a." + c + ")",
++                    factor = "(tevin_c." + c + " + floor(tevin_c." + c + " * 0.0078125))";
++  const char *round = scale != 3 ? (op ? " + 127.0" : " + 128.0") : "";
++  const std::string lerp = "((" + a + " * 256.0 + " + diff + " * " + factor + ")" + times[scale] + ")";
++  const std::string rounded = "floor((" + lerp + round + ") * 0.00390625)";
++  const std::string v = "(" + d + (op ? " - " : " + ") + rounded + ")";
++  return scale == 3 ? "floor(" + v + " * 0.5)" : v;
++}
++
++// the comparison modes (bias 3) as kColorCompare / kAlphaCompare: gtf/gtv a > b, eqf/eqv a == b, as 0 or 1
++const char *kColorCompareX[8] = {
++    "(tevin_c.rgb * gtf(tevin_a.r, tevin_b.r))",
++    "(tevin_c.rgb * eqf(tevin_a.r, tevin_b.r))",
++    "(tevin_c.rgb * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
++    "(tevin_c.rgb * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
++    "(tevin_c.rgb * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
++    "(tevin_c.rgb * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
++    "(tevin_c.rgb * gtv(tevin_a.rgb, tevin_b.rgb))",
++    "(tevin_c.rgb * eqv(tevin_a.rgb, tevin_b.rgb))"};
++const char *kAlphaCompareX[8] = {
++    "(tevin_c.a * gtf(tevin_a.r, tevin_b.r))",
++    "(tevin_c.a * eqf(tevin_a.r, tevin_b.r))",
++    "(tevin_c.a * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
++    "(tevin_c.a * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
++    "(tevin_c.a * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
++    "(tevin_c.a * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
++    "(tevin_c.a * gtf(tevin_a.a, tevin_b.a))",
++    "(tevin_c.a * eqf(tevin_a.a, tevin_b.a))"};
++
++// an alpha comparison as 0 or 1 (AlphaFunc's operators in order: never, <, ==, <=, >, !=, >=, always)
++std::string AlphaFuncX(unsigned f, const char *ref) {
++  const std::string r = ref;
++  switch (f) {
++  case 1:
++    return "gtf(" + r + ", prev.a)";
++  case 2:
++    return "eqf(prev.a, " + r + ")";
++  case 3:
++    return "(1.0 - gtf(prev.a, " + r + "))";
++  case 4:
++    return "gtf(prev.a, " + r + ")";
++  case 5:
++    return "(1.0 - eqf(prev.a, " + r + "))";
++  case 6:
++    return "(1.0 - gtf(" + r + ", prev.a))";
++  case 7:
++    return "1.0";
++  default:
++    return "0.0";
++  }
++}
++
++} // namespace
++
++std::string GxVertexShaderXenos(const ShaderKey &k) {
++  std::string out = "#version 300 es\nprecision highp float;\n";
++  out += kUniformBlocks;
++  // the draw's matrix indices (A: position, texture 0-2; B: texture 3-6; C: texture 7) and C.y the widening
++  out += "layout(push_constant) uniform PC {\n  vec4 uMtxA;\n  vec4 uMtxB;\n  vec4 uMtxC;\n};\n";
++  out += "layout(location = 0) in vec3 aPos;\n";
++  if (Has(k, 1u))
++    out += "layout(location = 1) in vec3 aNrm;\n";
++  if (Has(k, 2u))
++    out += "layout(location = 2) in vec3 aBin;\nlayout(location = 3) in vec3 aTan;\n";
++  if (Has(k, 4u))
++    out += "layout(location = 4) in vec4 aClr0;\n";
++  if (Has(k, 8u))
++    out += "layout(location = 5) in vec4 aClr1;\n";
++  for (int i = 0; i < 8; i++)
++    if (Has(k, 16u << i))
++      Add(out, "layout(location = %d) in vec2 aTex%d;\n", 6 + i, i);
++  if (Has(k, 1u << 12))
++    out += "layout(location = 14) in vec4 aMtxA;\nlayout(location = 15) in vec4 aMtxB;\n";
++  out += "out vec4 vColor0;\nout vec4 vColor1;\n";
++  for (unsigned i = 0; i < k.numTexGens; i++)
++    Add(out, "out vec3 vTex%u;\n", i);
++  const bool fog = ((k.fog >> 1) & 7) != 0;
++  if (fog)
++    out += "out vec2 vDepth;\n";
++  out += "void main() {\n";
++  out += "  float pi = " + XenosMtx(k, 0) + ";\n";
++  out += "  int pr = int(pi);\n";
++  out += "  vec4 p4 = vec4(aPos, 1.0);\n";
++  out += "  vec3 pos = vec3(dot(posTex[pr], p4), dot(posTex[pr + 1], p4), dot(posTex[pr + 2], p4));\n";
++  out += "  vec3 nrm = vec3(0.0, 0.0, 1.0);\n  vec3 vbin = vec3(0.0);\n  vec3 vtan = vec3(0.0);\n";
++  if (Has(k, 1u)) {
++    out += "  int ni = int(mod(pi, 32.0));\n";
++    out += "  nrm = vec3(dot(nrmMtx[ni].xyz, aNrm), dot(nrmMtx[ni + 1].xyz, aNrm), dot(nrmMtx[ni + 2].xyz, "
++           "aNrm));\n";
++    // (normalize where the length is above 0, as GxVertexShader's if, without a branch or a NaN on the other side)
++    out += "  nrm = nrm * inversesqrt(max(dot(nrm, nrm), 1e-30));\n";
++    if (Has(k, 2u)) {
++      out += "  vbin = vec3(dot(nrmMtx[ni].xyz, aBin), dot(nrmMtx[ni + 1].xyz, aBin), dot(nrmMtx[ni + 2].xyz, "
++             "aBin));\n";
++      out += "  vtan = vec3(dot(nrmMtx[ni].xyz, aTan), dot(nrmMtx[ni + 1].xyz, aTan), dot(nrmMtx[ni + 2].xyz, "
++             "aTan));\n";
++    }
++  }
++  if (k.orthographic)
++    out += "  vec4 clip = vec4(proj[0].x * pos.x + proj[0].y, proj[0].z * pos.y + proj[0].w, proj[1].x * pos.z "
++           "+ proj[1].y, 1.0);\n";
++  else
++    out += "  vec4 clip = vec4(proj[0].x * pos.x + proj[0].y * pos.z, proj[0].z * pos.y + proj[0].w * pos.z, "
++           "proj[1].x * pos.z + proj[1].y, -pos.z);\n";
++  // (the same text as GxVertexShader's: VulkanGlsl rewrites its depth for Vulkan's 0..w)
++  out += "  float W = vp[1].z, H = vp[1].w;\n";
++  out += "  gl_Position = vec4(((vp[0].w - 342.0) * 2.0 / W - 1.0) * clip.w + vp[0].x * 2.0 / W * clip.x,\n"
++         "                     ((vp[1].x - 342.0) * 2.0 / H - 1.0) * clip.w + vp[0].y * 2.0 / H * clip.y,\n"
++         "                     2.0 * (vp[0].z * clip.z + vp[1].y * clip.w) / 16777215.0 - clip.w, clip.w);\n"
++         "  gl_PointSize = max(1.0, proj[1].w);\n";
++  if (k.orthographic)
++    out += "  float cx = ((vp[0].w - 342.0) * 2.0 / W - 1.0) * gl_Position.w;\n"
++           "  gl_Position.x = cx + (gl_Position.x - cx) * uMtxC.y;\n";
++  out += "  gl_Position.xy -= gl_Position.w * vec2(1.0 / (6.0 * W), 1.0 / (6.0 * H));\n";
++  if (fog)
++    out += "  vDepth = gl_Position.zw;\n";
++  out += "  vec4 col0 = vec4(1.0);\n  vec4 col1 = vec4(1.0);\n";
++  for (unsigned c = 0; c < 2 && c < k.numChans; c++) {
++    Light(out, k, static_cast<int>(c), false);
++    Light(out, k, static_cast<int>(c), true);
++  }
++  if (k.numChans == 0)
++    out += Has(k, 4u) ? "  col0 = aClr0;\n" : "  col0 = vec4(1.0);\n";
++  if (k.numChans < 2)
++    out += Has(k, 8u) ? "  col1 = aClr1;\n" : "  col1 = col0;\n";
++  out += "  vColor0 = col0;\n  vColor1 = col1;\n";
++  for (unsigned i = 0; i < k.numTexGens; i++) {
++    const std::uint32_t g = k.texGen[i];
++    const unsigned proj = (g >> 1) & 1, form = (g >> 2) & 1, type = (g >> 4) & 7, row = (g >> 7) & 31;
++    Add(out, "  {\n    vec4 src = vec4(0.0, 0.0, 1.0, 1.0);\n");
++    if (row == 0)
++      out += "    src = vec4(aPos, 1.0);\n";
++    else if (row == 1 && Has(k, 1u))
++      out += "    src = vec4(aNrm, 1.0);\n";
++    else if (row == 2)
++      out += "    src = col0;\n";
++    else if (row == 3 && Has(k, 2u))
++      out += "    src = vec4(aTan, 1.0);\n";
++    else if (row == 4 && Has(k, 2u))
++      out += "    src = vec4(aBin, 1.0);\n";
++    else if (row >= 5 && row <= 12 && Has(k, 16u << (row - 5)))
++      Add(out, "    src = vec4(aTex%u, 1.0, 1.0);\n", row - 5);
++    if (form == 0)
++      out += "    src.z = 1.0;\n";
++    if (type == 1) {
++      const unsigned source = (g >> 12) & 7, light = (g >> 15) & 7;
++      if (source < i && Has(k, 2u)) {
++        Add(out, "    vec3 ldir = normalize(lights[%u].xyz - pos);\n", light * 5 + 3);
++        Add(out, "    vTex%u = vTex%u + vec3(dot(ldir, vtan), dot(ldir, vbin), 0.0);\n", i, source);
++      } else if (source < i) {
++        Add(out, "    vTex%u = vTex%u;\n", i, source);
++      } else {
++        Add(out, "    vTex%u = vec3(0.0, 0.0, 1.0);\n", i);
++      }
++    } else if (type == 2 || type == 3) {
++      Add(out, "    vTex%u = vec3(col%u.xy, 1.0);\n", i, type - 2);
++    } else {
++      out += "    int ti = int(" + XenosMtx(k, i + 1) + ");\n";
++      if (proj)
++        out += "    vec3 t = vec3(dot(src, posTex[ti]), dot(src, posTex[ti + 1]), dot(src, posTex[ti + 2]));\n";
++      else
++        out += "    vec3 t = vec3(dot(src, posTex[ti]), dot(src, posTex[ti + 1]), 1.0);\n";
++      if (k.dualTex) {
++        const std::uint32_t post = k.postGen[i];
++        if (post & 0x100)
++          out += "    t = t * inversesqrt(max(dot(t, t), 1e-30));\n";
++        const unsigned pr = post & 63;
++        Add(out,
++            "    t = vec3(dot(postMtx[%u].xyz, t) + postMtx[%u].w, dot(postMtx[%u].xyz, t) + postMtx[%u].w, "
++            "dot(postMtx[%u].xyz, t) + postMtx[%u].w);\n",
++            pr, pr, pr + 1, pr + 1, pr + 2, pr + 2);
++      }
++      out += "    t.xy = t.z == 0.0 ? clamp(t.xy * 0.5, vec2(-1.0), vec2(1.0)) : t.xy;\n";
++      Add(out, "    vTex%u = t;\n", i);
++    }
++    out += "  }\n";
++  }
++  out += "}\n";
++  return out;
++}
++
++std::string GxFragmentShaderXenos(const ShaderKey &k) {
++  std::string out = "#version 300 es\nprecision highp float;\n";
++  out += "layout(std140) uniform PX {\n"
++         "  vec4 colors[4];\n"
++         "  vec4 konst[4];\n"
++         "  vec4 alphaRef;\n"
++         "  vec4 fogParam[2];\n"
++         "  vec4 coordSize[8];\n"
++         "  vec4 mapSize[8];\n"
++         "  vec4 indScale[4];\n"
++         "  vec4 indMtx[6];\n"
++         "};\n";
++  for (int m = 0; m < 8; m++)
++    if (k.texMaps & (1u << m))
++      Add(out, "uniform sampler2D s%d;\n", m);
++  out += "in vec4 vColor0;\nin vec4 vColor1;\n";
++  for (unsigned i = 0; i < k.numTexGens; i++)
++    Add(out, "in vec3 vTex%u;\n", i);
++  const unsigned fsel = (k.fog >> 1) & 7;
++  if (fsel)
++    out += "in vec2 vDepth;\n";
++  out += "out vec4 oColor;\n";
++  // helpers without control flow (xost inlines them): the wrap to 8 bits, comparisons as 0 or 1, truncation
++  out += "float w8(float x) { return x - 256.0 * floor(x * 0.00390625); }\n"
++         "vec3 w8(vec3 x) { return x - 256.0 * floor(x * 0.00390625); }\n"
++         "vec4 w8(vec4 x) { return x - 256.0 * floor(x * 0.00390625); }\n"
++         "float gtf(float a, float b) { return 1.0 - step(a, b); }\n"
++         "float eqf(float a, float b) { return step(a, b) * step(b, a); }\n"
++         "vec3 gtv(vec3 a, vec3 b) { return vec3(1.0) - step(a, b); }\n"
++         "vec3 eqv(vec3 a, vec3 b) { return step(a, b) * step(b, a); }\n"
++         "vec2 tr2(vec2 x) { return sign(x) * floor(abs(x)); }\n";
++  for (int m = 0; m < 8; m++)
++    if (k.texMaps & (1u << m))
++      Add(out,
++          "vec4 texmap%d(vec2 c) {\n"
++          "  return floor(texture(s%d, c / (128.0 * mapSize[%d].xy), mapSize[%d].z) * 255.0 + 0.5);\n"
++          "}\n",
++          m, m, m, m);
++  out += "void main() {\n";
++  out += "  vec4 prev = colors[0];\n  vec4 c0 = colors[1];\n  vec4 c1 = colors[2];\n  vec4 c2 = colors[3];\n";
++  out += "  vec4 rastemp = vec4(0.0);\n  vec4 textemp = vec4(0.0);\n  vec4 konsttemp = vec4(0.0);\n";
++  out += "  vec4 tevin_a, tevin_b, tevin_c, tevin_d;\n";
++  out += "  vec2 tevcoord = vec2(0.0);\n  float alphabump = 0.0;\n";
++  out += "  vec4 ras0 = floor(clamp(vColor0, 0.0, 1.0) * 255.0 + 0.5);\n";
++  out += "  vec4 ras1 = floor(clamp(vColor1, 0.0, 1.0) * 255.0 + 0.5);\n";
++  for (unsigned i = 0; i < k.numTexGens; i++)
++    Add(out, "  vec2 fixuv%u = tr2(vTex%u.xy / (vTex%u.z == 0.0 ? 1.0 : vTex%u.z) * coordSize[%u].xy * 128.0);\n", i,
++        i, i, i, i);
++  for (unsigned s = 0; s < k.numIndStages && s < 4; s++) {
++    const unsigned map = (k.indRef >> (6 * s)) & 7, coord = (k.indRef >> (6 * s + 3)) & 7;
++    if (coord < k.numTexGens && (k.texMaps & (1u << map)))
++      Add(out, "  vec3 iindtex%u = texmap%u(floor(fixuv%u * indScale[%u].xy)).abg;\n", s, map, coord, s);
++    else
++      Add(out, "  vec3 iindtex%u = vec3(0.0);\n", s);
++  }
++  for (unsigned n = 0; n < k.numStages; n++) {
++    const std::uint32_t cc = k.colorEnv[n], ac = k.alphaEnv[n], order = k.order[n], ind = k.indCmd[n];
++    const unsigned map = order & 7, coord = (order >> 3) & 7, enable = (order >> 6) & 1, chan = (order >> 7) & 7;
++    const bool hasCoord = coord < k.numTexGens;
++    Add(out, "  // stage %u\n  {\n", n);
++    const unsigned bt = ind & 3, fmt = (ind >> 2) & 3, bias = (ind >> 4) & 7, bs = (ind >> 7) & 3,
++                   mid = (ind >> 9) & 15, sw = (ind >> 13) & 7, tw = (ind >> 16) & 7, addprev = (ind >> 20) & 1;
++    const bool indirect = ind != 0 && bt < k.numIndStages;
++    if (indirect) {
++      // "& 255/31/15/7" keeps the low bits (mod), the bump alpha's "& 248/224/240/248" the high ones
++      static const char *fmtMod[4] = {"", "32.0", "16.0", "8.0"};
++      static const char *alphaStep[4] = {"8.0", "32.0", "16.0", "8.0"};
++      static const char *alphaInv[4] = {"0.125", "0.03125", "0.0625", "0.125"};
++      static const char *biasField[8] = {"", "x", "y", "xy", "z", "xz", "yz", "xyz"};
++      static const char *biasAdd[4] = {"-128.0", "1.0", "1.0", "1.0"};
++      if (bs)
++        Add(out, "    alphabump = floor(iindtex%u.%c * %s) * %s;\n", bt, "xxyz"[bs], alphaInv[fmt], alphaStep[fmt]);
++      if (fmt)
++        Add(out, "    vec3 crd = mod(iindtex%u, %s);\n", bt, fmtMod[fmt]);
++      else
++        Add(out, "    vec3 crd = iindtex%u;\n", bt);
++      if (bias)
++        Add(out, "    crd.%s += %s;\n", biasField[bias], biasAdd[fmt]);
++      out += "    vec2 trans = vec2(0.0);\n";
++      // the matrix's shift: indMtx[r].w holds 2^-shift (a shift left where it is negative, exact)
++      if (mid >= 1 && mid <= 3) {
++        const unsigned r = 2 * (mid - 1);
++        Add(out, "    trans = floor(vec2(dot(indMtx[%u].xyz, crd), dot(indMtx[%u].xyz, crd)) * 0.125);\n", r, r + 1);
++        Add(out, "    trans = floor(trans * indMtx[%u].w);\n", r);
++      } else if (mid >= 5 && mid <= 7 && hasCoord) {
++        const unsigned r = 2 * (mid - 5);
++        Add(out, "    trans = floor(fixuv%u * crd.xx * 0.00390625);\n", coord);
++        Add(out, "    trans = floor(trans * indMtx[%u].w);\n", r);
++      } else if (mid >= 9 && mid <= 11 && hasCoord) {
++        const unsigned r = 2 * (mid - 9);
++        Add(out, "    trans = floor(fixuv%u * crd.yy * 0.00390625);\n", coord);
++        Add(out, "    trans = floor(trans * indMtx[%u].w);\n", r);
++      }
++      static const char *wrap[8] = {"", "32768.0", "16384.0", "8192.0", "4096.0", "2048.0", "0", "0"};
++      if (hasCoord) {
++        Add(out, "    vec2 wrapped = fixuv%u;\n", coord);
++        if (sw == 6)
++          out += "    wrapped.x = 0.0;\n";
++        else if (sw)
++          Add(out, "    wrapped.x = mod(wrapped.x, %s);\n", wrap[sw]);
++        if (tw == 6)
++          out += "    wrapped.y = 0.0;\n";
++        else if (tw)
++          Add(out, "    wrapped.y = mod(wrapped.y, %s);\n", wrap[tw]);
++      } else {
++        out += "    vec2 wrapped = vec2(0.0);\n";
++      }
++      out += addprev ? "    tevcoord += wrapped + trans;\n" : "    tevcoord = wrapped + trans;\n";
++    } else if (hasCoord) {
++      Add(out, "    tevcoord = fixuv%u;\n", coord);
++    } else {
++      out += "    tevcoord = vec2(0.0);\n";
++    }
++    const std::string rswap = Swizzle(k.swap[ac & 3]);
++    const std::string tswap = Swizzle(k.swap[(ac >> 2) & 3]);
++    if (enable && (k.texMaps & (1u << map)))
++      Add(out, "    textemp = texmap%u(tevcoord).%s;\n", map, tswap.c_str());
++    else
++      out += "    textemp = vec4(255.0);\n";
++    switch (chan) {
++    case 0:
++      Add(out, "    rastemp = ras0.%s;\n", rswap.c_str());
++      break;
++    case 1:
++      Add(out, "    rastemp = ras1.%s;\n", rswap.c_str());
++      break;
++    case 5:
++      out += "    rastemp = vec4(alphabump);\n";
++      break;
++    case 6:
++      // alphabump | (alphabump >> 5): its low three bits are 0, so the or is a sum
++      out += "    rastemp = vec4(alphabump + floor(alphabump * 0.03125));\n";
++      break;
++    default:
++      out += "    rastemp = vec4(0.0);\n";
++      break;
++    }
++    const unsigned kc = k.konst[n] & 0xFF, ka = (k.konst[n] >> 8) & 0xFF;
++    Add(out, "    konsttemp = vec4(%s, %s);\n", KonstColorX(kc).c_str(), KonstAlphaX(ka).c_str());
++    const unsigned ca = (cc >> 12) & 15, cb = (cc >> 8) & 15, cc2 = (cc >> 4) & 15;
++    const unsigned aa = (ac >> 13) & 7, ab = (ac >> 10) & 7, ac2 = (ac >> 7) & 7;
++    Add(out, "    tevin_a = vec4(%s, %s);\n", WrapIn(kColorInX[ca], ca < 8).c_str(), WrapIn(kAlphaInX[aa], aa < 4).c_str());
++    Add(out, "    tevin_b = vec4(%s, %s);\n", WrapIn(kColorInX[cb], cb < 8).c_str(), WrapIn(kAlphaInX[ab], ab < 4).c_str());
++    Add(out, "    tevin_c = vec4(%s, %s);\n", WrapIn(kColorInX[cc2], cc2 < 8).c_str(),
++        WrapIn(kAlphaInX[ac2], ac2 < 4).c_str());
++    Add(out, "    tevin_d = vec4(%s, %s);\n", kColorInX[cc & 15], kAlphaInX[(ac >> 4) & 7]);
++    {
++      const unsigned b = (cc >> 16) & 3, op = (cc >> 18) & 1, clampOut = (cc >> 19) & 1, scale = (cc >> 20) & 3,
++                     dest = (cc >> 22) & 3;
++      const std::string v = b == 3 ? std::string("(tevin_d.rgb + ") + kColorCompareX[op | scale << 1] + ")"
++                                   : RegularX("rgb", b, op, scale);
++      Add(out, "    %s.rgb = clamp(%s, %s);\n", kDest[dest], v.c_str(),
++          clampOut ? "vec3(0.0), vec3(255.0)" : "vec3(-1024.0), vec3(1023.0)");
++    }
++    {
++      const unsigned b = (ac >> 16) & 3, op = (ac >> 18) & 1, clampOut = (ac >> 19) & 1, scale = (ac >> 20) & 3,
++                     dest = (ac >> 22) & 3;
++      const std::string v = b == 3 ? std::string("(tevin_d.a + ") + kAlphaCompareX[op | scale << 1] + ")"
++                                   : RegularX("a", b, op, scale);
++      Add(out, "    %s.a = clamp(%s, %s);\n", kDest[dest], v.c_str(), clampOut ? "0.0, 255.0" : "-1024.0, 1023.0");
++    }
++    out += "  }\n";
++  }
++  if (k.numStages) {
++    const unsigned cd = (k.colorEnv[k.numStages - 1] >> 22) & 3, ad = (k.alphaEnv[k.numStages - 1] >> 22) & 3;
++    if (cd)
++      Add(out, "  prev.rgb = %s.rgb;\n", kDest[cd]);
++    if (ad)
++      Add(out, "  prev.a = %s.a;\n", kDest[ad]);
++  }
++  out += "  prev = w8(prev);\n";
++  {
++    const unsigned f0 = k.alphaTest & 7, f1 = (k.alphaTest >> 3) & 7, logic = (k.alphaTest >> 6) & 3;
++    const bool always = (f0 == 7 && f1 == 7) || (logic == 1 && (f0 == 7 || f1 == 7));
++    if (!always) {
++      const std::string a = AlphaFuncX(f0, "alphaRef.x"), b = AlphaFuncX(f1, "alphaRef.y");
++      std::string pass;
++      switch (logic) {
++      case 0:
++        pass = a + " * " + b;
++        break;
++      case 1:
++        pass = "max(" + a + ", " + b + ")";
++        break;
++      case 2:
++        pass = "abs(" + a + " - " + b + ")";
++        break;
++      default:
++        pass = "(1.0 - abs(" + a + " - " + b + "))";
++        break;
++      }
++      // (an if around a discard alone: xost kills on its predicate, no branch)
++      out += "  if (" + pass + " < 0.5) discard;\n";
++    }
++  }
++  if (fsel) {
++    const unsigned proj = k.fog & 1;
++    // the window depth as gl_FragCoord.z has it: z / w of the clip position, which both interpolate exactly
++    out += "  float zc = floor(vDepth.x / vDepth.y * 16777215.0);\n";
++    if (proj == 0)
++      out += "  float ze = (fogParam[0].x * 16777216.0) / (fogParam[0].z - floor(zc * fogParam[0].w));\n";
++    else
++      out += "  float ze = fogParam[0].x * zc / 16777216.0;\n";
++    out += "  float fog = clamp(ze - fogParam[0].y, 0.0, 1.0);\n";
++    if (fsel == 4)
++      out += "  fog = 1.0 - exp2(-8.0 * fog);\n";
++    else if (fsel == 5)
++      out += "  fog = 1.0 - exp2(-8.0 * fog * fog);\n";
++    else if (fsel == 6)
++      out += "  fog = exp2(-8.0 * (1.0 - fog));\n";
++    else if (fsel == 7)
++      out += "  fog = 1.0 - fog;\n  fog = exp2(-8.0 * fog * fog);\n";
++    out += "  float ifog = floor(fog * 256.0 + 0.5);\n";
++    // (Blood Mist as GxFragmentShader's, by a mix rather than an if: a weight of 0 leaves the colour)
++    out += "  vec3 fogCol = fogParam[1].xyz;\n"
++           "  float fogRed = min(105.0, dot(fogCol, vec3(0.299, 0.587, 0.114)) * 0.75);\n"
++           "  fogCol = mix(fogCol, vec3(fogRed, fogRed * 0.32, fogRed * 0.42), fogParam[1].w * smoothstep(0.2, 0.85, "
++           "fog));\n";
++    out += "  prev.rgb = floor((prev.rgb * (256.0 - ifog) + floor(fogCol + 0.5) * ifog) * 0.00390625);\n";
++  }
++  out += "  oColor = prev / 255.0;\n";
++  out += "  oColor.a = alphaRef.z >= 0.0 ? alphaRef.z / 255.0 : oColor.a;\n}\n";
++  return out;
++}
++#endif
++
+ void SetTevMath(int mode) { gTevMath = mode >= kTevMathShift && mode <= kTevMathBroken16 ? mode : kTevMathShift; }
+ 
+ int GetTevMath() { return gTevMath.load(); }
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_gl_shader.h b/port/android-decomp/app/src/main/cpp/gx_gl_shader.h
+--- a/port/android-decomp/app/src/main/cpp/gx_gl_shader.h	2026-12-16 23:40:43.529098400 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_gl_shader.h	2026-12-16 23:47:54.989506900 -0500
+@@ -43,6 +43,12 @@
+ 
+ std::string GxVertexShader(const ShaderKey &key);
+ std::string GxFragmentShader(const ShaderKey &key);
++#ifdef LEON360_FLOAT_TEV
++// (leon360) the same shaders in floats alone, for the Xbox 360's xost (gx_gl_shader.cpp); GxVertexShader and
++// GxFragmentShader return them
++std::string GxVertexShaderXenos(const ShaderKey &key);
++std::string GxFragmentShaderXenos(const ShaderKey &key);
++#endif
+ // The soft alpha test of MSAA (the sample mask, 1.1.0) in the fragment shaders made from now on: Vulkan's renderer on,
+ // OpenGL ES's off (1.1.1: a user's Adreno 730 with MSAA lost every alpha-tested draw, grass, hair, fire, the HUD; the
+ // sample mask on GLES's tiled MSAA, EXT_multisampled_render_to_texture, is not to be trusted). Default on.
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_vk.cpp b/port/android-decomp/app/src/main/cpp/gx_vk.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-16 23:40:43.652101300 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-16 23:53:31.127570100 -0500
+@@ -27,6 +27,7 @@
+ #include <chrono>
+ #include <initializer_list>
+ #include <memory>
++#include <type_traits>
+ #include <mutex>
+ #include <string>
+ #include <thread>
+@@ -44,6 +45,20 @@
+ #include <android/native_window.h>
+ #endif
+ 
++#ifdef LEON360_XSDK
++// (leon360) the Xbox 360's screen: vulkan4xenon's one display, plane and 1280x720 mode (VK_KHR_display). The layer is
++// linked into the program; its entry points are reached under other names, as re4vk's function pointers keep theirs.
++extern "C" VkResult l360_v4x_display_properties(VkPhysicalDevice physical, std::uint32_t *count,
++                                                VkDisplayPropertiesKHR *properties)
++    __asm__("vkGetPhysicalDeviceDisplayPropertiesKHR");
++extern "C" VkResult l360_v4x_display_modes(VkPhysicalDevice physical, VkDisplayKHR display, std::uint32_t *count,
++                                           VkDisplayModePropertiesKHR *properties)
++    __asm__("vkGetDisplayModePropertiesKHR");
++extern "C" VkResult l360_v4x_display_surface(VkInstance instance, const VkDisplaySurfaceCreateInfoKHR *info,
++                                             const VkAllocationCallbacks *allocator, VkSurfaceKHR *surface)
++    __asm__("vkCreateDisplayPlaneSurfaceKHR");
++#endif
++
+ namespace re4gx {
+ 
+ namespace {
+@@ -1672,7 +1687,7 @@
+     const unsigned primitive = k.topology;
+     const std::uint32_t layout = k.layout, stride = k.stride;
+     // vertex attributes as GL's SetAttributes (gx_gl.cpp)
+-    VkVertexInputAttributeDescription attrs[15];
++    VkVertexInputAttributeDescription attrs[16];
+     std::uint32_t n = 0, off = 0;
+     attrs[n++] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, off};
+     off += 12;
+@@ -1695,8 +1710,17 @@
+         attrs[n++] = {static_cast<std::uint32_t>(6 + t), 0, VK_FORMAT_R32G32_SFLOAT, off};
+         off += 8;
+       }
++#ifdef LEON360_FLOAT_TEV
++    // (leon360) the matrix indices' first two words as bytes the GPU turns into floats (vulkan4xenon has no integer
++    // vertex formats; texture matrix 7, the third word, is the draw's: GxVertexShaderXenos)
++    if (layout & RE4_GX_V_MATRIX) {
++      attrs[n++] = {14, 0, VK_FORMAT_R8G8B8A8_USCALED, off};
++      attrs[n++] = {15, 0, VK_FORMAT_R8G8B8A8_USCALED, off + 4};
++    }
++#else
+     if (layout & RE4_GX_V_MATRIX)
+       attrs[n++] = {14, 0, VK_FORMAT_R32G32B32_UINT, off};
++#endif
+     const VkVertexInputBindingDescription binding{0, std::max<std::uint32_t>(stride, 4), VK_VERTEX_INPUT_RATE_VERTEX};
+     auto vin = Make<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+     vin.vertexBindingDescriptionCount = 1;
+@@ -2392,6 +2416,15 @@
+   }
+   // a fixed pass's constants by name (VkFixedLayout)
+   template <class T> static void Put(std::vector<std::uint8_t> &pc, const Fixed &f, const char *name, const T &v) {
++#ifdef LEON360_FLOAT_TEV
++    // (leon360) the Xbox 360's fixed shaders hold their modes as floats (gx_fixed_shaders.h)
++    if constexpr (std::is_integral<T>::value) {
++      const float x = static_cast<float>(v);
++      if (const VkFixedLayout::Constant *c = f.constants.Find(name))
++        std::memcpy(pc.data() + c->offset, &x, std::min<std::size_t>(sizeof(x), c->size));
++      return;
++    }
++#endif
+     if (const VkFixedLayout::Constant *c = f.constants.Find(name))
+       std::memcpy(pc.data() + c->offset, &v, std::min<std::size_t>(sizeof(T), c->size));
+   }
+@@ -3615,6 +3648,35 @@
+     if (f.uniform.size() != before)
+       streamMoved = true;  // a new buffer: the other blocks must follow into it (DrawProgram keeps room, so rarely)
+     const std::size_t copyN = copyBytes ? std::min(copyBytes, blockBytes) : blockBytes;
++#ifdef LEON360_FLOAT_TEV
++    // (leon360) the pixel block as the Xbox 360's fragment shaders read it (GxFragmentShaderXenos): every field a
++    // float, the shifts as the powers of two they divide by
++    PixelBlock xenos;
++    if (binding == kPixelBinding && copyN >= sizeof(PixelBlock)) {
++      const PixelBlock &px = *static_cast<const PixelBlock *>(data);
++      // an int field of the block holding a float's bits
++      const auto bits = [](float v) {
++        std::int32_t u;
++        std::memcpy(&u, &v, 4);
++        return u;
++      };
++      xenos = px;
++      for (int i = 0; i < 4; i++)
++        for (int j = 0; j < 4; j++) {
++          xenos.colors[i][j] = bits(static_cast<float>(px.colors[i][j]));
++          xenos.konst[i][j] = bits(static_cast<float>(px.konst[i][j]));
++          xenos.indScale[i][j] = bits(std::exp2(-static_cast<float>(px.indScale[i][j])));
++        }
++      for (int j = 0; j < 4; j++)
++        xenos.alphaRef[j] = bits(static_cast<float>(px.alphaRef[j]));
++      xenos.fog[0][3] = std::exp2(-px.fog[0][3]);
++      for (int i = 0; i < 6; i++)
++        for (int j = 0; j < 4; j++)
++          xenos.indMtx[i][j] = bits(j == 3 ? std::exp2(-static_cast<float>(px.indMtx[i][j]))
++                                           : static_cast<float>(px.indMtx[i][j]));
++      data = &xenos;
++    }
++#endif
+     std::memcpy(f.uniform[b].map + at, data, std::min<std::size_t>(copyN, kUboRange[binding]));
+     uboBlock = b;
+     uboOffset[binding] = static_cast<std::uint32_t>(at);
+@@ -3742,9 +3804,19 @@
+     }
+     // uMtx and uWiden
+     VkDrawConstants c{};
++#ifdef LEON360_FLOAT_TEV
++    for (int j = 0; j < 4 && !merge; j++) {
++      c.mtxA[j] = static_cast<float>((d.matrices[0] >> (8 * j)) & 255u);
++      c.mtxB[j] = static_cast<float>((d.matrices[1] >> (8 * j)) & 255u);
++    }
++    if (!merge)
++      c.mtxC[0] = static_cast<float>(d.matrices[2] & 255u);
++    c.mtxC[1] = WidenFor(k);
++#else
+     if (!merge)
+       std::memcpy(c.mtx, d.matrices, sizeof(c.mtx));
+     c.widen = WidenFor(k);
++#endif
+     if (!constantsValid || std::memcmp(&c, &boundConstants, sizeof(c)) != 0) {
+       vkCmdPushConstants(cb, gxLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(c), &c);
+       if (constantsValid)
+@@ -4693,6 +4765,7 @@
+     }
+   }
+   bool MakeSwapchain() {
++#if defined(__ANDROID__) || defined(LEON360_XSDK)
+ #ifdef __ANDROID__
+     if (!window || !vkCreateAndroidSurfaceKHR || !vkCreateSwapchainKHR)
+       return false;
+@@ -4704,6 +4777,40 @@
+       if (!Check(vkCreateAndroidSurfaceKHR(vk.instance, &sci, nullptr, &surfaceKhr), "vkCreateAndroidSurfaceKHR"))
+         return false;
+     }
++#else
++    // (leon360) the console's display: its one mode on plane 0, full screen, opaque, unturned (vulkan4xenon's
++    // docs/SUPPORT.md, "Display and swapchain"); `window` is the host's token that the screen is there
++    if (!window || !vkCreateSwapchainKHR)
++      return false;
++    DropSwapchain(false);
++    swapStale = false;
++    if (!surfaceKhr) {
++      std::uint32_t displays = 1;
++      VkDisplayPropertiesKHR display{};
++      if (l360_v4x_display_properties(vk.physical, &displays, &display) < 0 || displays == 0) {
++        GXLOG("Vulkan: no display");
++        return false;
++      }
++      std::uint32_t modes = 1;
++      VkDisplayModePropertiesKHR mode{};
++      if (l360_v4x_display_modes(vk.physical, display.display, &modes, &mode) < 0 || modes == 0) {
++        GXLOG("Vulkan: the display has no mode");
++        return false;
++      }
++      auto sci = Make<VkDisplaySurfaceCreateInfoKHR>(VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR);
++      sci.displayMode = mode.displayMode;
++      sci.planeIndex = 0;
++      sci.planeStackIndex = 0;
++      sci.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++      sci.globalAlpha = 1.0f;
++      sci.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;
++      sci.imageExtent = mode.parameters.visibleRegion;
++      if (!Check(l360_v4x_display_surface(vk.instance, &sci, nullptr, &surfaceKhr), "vkCreateDisplayPlaneSurfaceKHR"))
++        return false;
++      GXLOG("Vulkan: the console's display, %ux%u at %u mHz", mode.parameters.visibleRegion.width,
++            mode.parameters.visibleRegion.height, mode.parameters.refreshRate);
++    }
++#endif
+     VkBool32 supported = VK_FALSE;
+     vkGetPhysicalDeviceSurfaceSupportKHR(vk.physical, vk.family, surfaceKhr, &supported);
+     if (!supported) {
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_vk_shader.cpp b/port/android-decomp/app/src/main/cpp/gx_vk_shader.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_vk_shader.cpp	2026-12-16 23:40:43.617099400 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_vk_shader.cpp	2026-12-16 23:49:49.130682400 -0500
+@@ -38,6 +38,8 @@
+     return 10;
+   if (name == "vPsxClip")
+     return 11;
++  if (name == "vDepth")
++    return 10;  // (leon360) the Xbox 360's shaders: the clip position's z and w for the fog (gx_gl_shader.cpp)
+   return -1;
+ }
+ 
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_vk_shader.h b/port/android-decomp/app/src/main/cpp/gx_vk_shader.h
+--- a/port/android-decomp/app/src/main/cpp/gx_vk_shader.h	2026-12-16 23:40:43.378577300 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_vk_shader.h	2026-12-16 23:53:21.024658600 -0500
+@@ -13,11 +13,22 @@
+ namespace re4gx {
+ 
+ // Push constants of the GX vertex shaders (both stages see the same range; only the vertex shader reads it).
++#ifdef LEON360_FLOAT_TEV
++// (leon360) the Xbox 360's shaders take floats alone (gx_gl_shader.cpp GxVertexShaderXenos): the draw's matrix indices
++// one a component, in their order (A: position, texture 0-2; B: texture 3-6; C.x: texture 7), and C.y the widening
++struct VkDrawConstants {
++  float mtxA[4];
++  float mtxB[4];
++  float mtxC[4];
++};
++static_assert(sizeof(VkDrawConstants) == 48, "three vec4");
++#else
+ struct VkDrawConstants {
+   std::uint32_t mtx[3];  // uMtx: the draw's matrix indices (not for merged draw calls)
+   float widen;           // uWiden: the flat draws' widening ("4:3", GxRenderer::SetWiden)
+ };
+ static_assert(sizeof(VkDrawConstants) == 16, "uvec3 + float");
++#endif
+ 
+ constexpr int kVkSetBlocks = 0;    // the uniform blocks (dynamic offsets)
+ constexpr int kVkSetTextures = 1;  // the eight combined image samplers
+diff -ruN a/port/android-decomp/app/src/main/cpp/vk_api.cpp b/port/android-decomp/app/src/main/cpp/vk_api.cpp
+--- a/port/android-decomp/app/src/main/cpp/vk_api.cpp	2026-12-16 23:40:43.575098000 -0500
++++ b/port/android-decomp/app/src/main/cpp/vk_api.cpp	2026-12-16 23:40:59.965936900 -0500
+@@ -1,7 +1,14 @@
+ // Run-time loading of the Vulkan entry points (vk_api.h).
+ #include "vk_api.h"
+ 
++#ifdef LEON360_XSDK
++// (leon360) the Xbox 360: vulkan4xenon is linked into the program, its entry points under their own names; this file's
++// function pointers keep those names, so the layer's vkGetInstanceProcAddr is reached through another
++extern "C" PFN_vkVoidFunction l360_v4x_get_instance_proc_addr(VkInstance instance, const char *name)
++    __asm__("vkGetInstanceProcAddr");
++#else
+ #include <dlfcn.h>
++#endif
+ 
+ namespace re4vk {
+ 
+@@ -21,6 +28,9 @@
+ bool LoadVulkan(std::string *error) {
+   if (gGetInstanceProcAddr)
+     return true;
++#ifdef LEON360_XSDK
++  gGetInstanceProcAddr = l360_v4x_get_instance_proc_addr;
++#else
+   // Android: libvulkan.so (API 24 and later); Linux: the loader's soname
+   const char *const names[] = {"libvulkan.so", "libvulkan.so.1"};
+   for (const char *n : names) {
+@@ -41,6 +51,7 @@
+     gLibrary = nullptr;
+     return false;
+   }
++#endif
+ #define RE4_VK_LOAD(name) name = reinterpret_cast<PFN_##name>(gGetInstanceProcAddr(nullptr, #name));
+   RE4_VK_GLOBAL(RE4_VK_LOAD)
+ #undef RE4_VK_LOAD
+diff -ruN a/port/android-decomp/app/src/main/cpp/vk_context.cpp b/port/android-decomp/app/src/main/cpp/vk_context.cpp
+--- a/port/android-decomp/app/src/main/cpp/vk_context.cpp	2026-12-16 23:40:43.111576500 -0500
++++ b/port/android-decomp/app/src/main/cpp/vk_context.cpp	2026-12-16 23:41:39.809729500 -0500
+@@ -128,6 +128,12 @@
+       return fail("no VK_KHR_android_surface");
+     extensions.push_back(VK_KHR_ANDROID_SURFACE_EXTENSION_NAME);
+ #endif
++#ifdef LEON360_XSDK
++    // (leon360) the Xbox 360: vulkan4xenon's screen is a display plane
++    if (!haveInstanceExtension(VK_KHR_DISPLAY_EXTENSION_NAME))
++      return fail("no VK_KHR_display");
++    extensions.push_back(VK_KHR_DISPLAY_EXTENSION_NAME);
++#endif
+   }
+   if (instanceApi < VK_API_VERSION_1_1 && haveInstanceExtension(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
+     extensions.push_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);

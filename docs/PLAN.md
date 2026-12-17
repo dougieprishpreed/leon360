@@ -60,11 +60,13 @@ The image end must stay below 0x8BBD0000 (largest end known to start on hardware
 - Game thread: the Dolphin OS threads run as stackful contexts on one hardware thread (CubeEvil4's design),
   switched by an xSDK-ABI context switch (`r14-r31` as 64-bit, `f14-f31`, `v20-v31`, CR, LR; r13 untouched).
 - Disc: read straight from the ISO through its FST (one open file; reads in large pieces, never 1 KB stdio).
-- Video: VBlank paced retraces, GX chunks to the render thread.
-- Renderer: CubeEvil4's GX core and Vulkan back end on vulkan4xenon (swapchain is colour-attachment only, 1280x720,
-  presented through a render pass; xost-safe generated shaders; a shader bundle for the TEV set).
-- Sound: the emulated DSP's 32 kHz stereo, resampled to the 360's 48 kHz on an audio thread.
-- Pads: XInput -> the GameCube pad (A/B/X/Y/triggers/sticks), rumble.
+- Video: retraces from a 59.94 Hz clock (the display's own vsync is a later step), GX chunks to the render thread.
+- Renderer (done, untested on hardware): CubeEvil4's GX core and Vulkan back end on vulkan4xenon (patch 0004: the
+  display's surface through VK_KHR_display, the loader linked in, float-only shaders for xost, the matrix indices as
+  bytes). Shaders are compiled on the console the first time and cached in `game:\shaders`; a prebuilt bundle for the
+  TEV set (vulkan4xenon's `v4x_shader_bundle`) would take that first-time stutter away.
+- Sound (done, untested): the core's 32 kHz stereo, resampled to xsdk's 48 kHz frames on a thread of its own.
+- Pads (done, untested): XamInputGetState -> the GameCube pad (A/B/X/Y, triggers, sticks, Z on RB/Back), rumble.
 - Memory card: a card image on the USB next to the XEX.
 
 ## Tests before a console build
