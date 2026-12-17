@@ -22,7 +22,8 @@ repository: the build takes it from your CubeEvil4 checkout and changes it with 
    - CubeEvil4's `port/tools/whole_prepare.py` writes the game tree with CubeEvil4's patches, except the ones that
      only hold on little-endian hosts (`SKIP_CE4`);
    - leon360's rules move the game's fixed GameCube addresses into the Xbox 360's address space (`RE4_GC`,
-     `RE4_PHYS`) and add a few explicit returns;
+     `RE4_PHYS`), widen the game's folded pointer checks (`(u32) p - 0x80000000 <= 0x02FFFFFF`) to the moved range
+     and add a few explicit returns;
    - CubeEvil4's runtime is copied and `patches/port/*.patch` are applied to it (CubeEvil4's GPL code: MEM1 in the
      program image, reading the disc image, the xSDK platform, and 0004 its Vulkan renderer on vulkan4xenon).
 3. `tools/build.py --profile host|xsdk --stage all` compiles every module and links them statically
@@ -33,7 +34,21 @@ address layout as the console:
 
     L360_LOG=run.log qemu-ppc build-host/leon360_host --data <folder with the .iso> --frames 3000
 
-`RE4_PAD_SCRIPT` drives the pads (`"START@300 A@400-3000/40"`), `L360_AUDIO_OUT=out.wav` records the sound.
+It drives the game and records its sound through the console's own controller mapping and resampler
+(`core/include/l360_console_io.h`, shared with `console/xsdk/main.cpp`):
+
+- `L360_PAD` scripts an Xbox 360 controller until the first room after the boot room loads (`NAME@FROM-TO[/EVERY]`:
+  held from FROM to TO, or tapped for 3 frames every EVERY frames; A B X Y START BACK LB RB UP DOWN LEFT RIGHT LT RT,
+  sticks LX+ LX- LY+ LY- RX+ RX- RY+ RY-);
+- `L360_PAD_FREE` takes over once the player is free (the room's main loop with nothing HUD-less on screen for 300
+  frames), its frames counted from then; while free the room and the camera are logged every second;
+- `L360_STOP_AFTER_FREE=N` ends the run N frames after that, `L360_AUDIO_OUT=out.wav` records the 48 kHz sound and
+  logs its level every 10 s. Without `L360_PAD`, CubeEvil4's `RE4_PAD_SCRIPT` drives the pad.
+
+A new game to the first area, walking and turning the camera:
+
+    L360_PAD="UP@100-3000/60 A@115-60000/60 START@130-60000/60" L360_PAD_FREE="LY+@60-420 RX+@480-540" \
+    L360_STOP_AFTER_FREE=660 qemu-ppc build-host/leon360_host --data <folder> --frames 30000
 
 The `xsdk` profile is the console's `default.xex`. Besides the game it builds CubeEvil4's GX renderer (`RENDER` in
 `tools/build.py`, `core/render`) and links vulkan4xenon and glslang. `console/xsdk/main.cpp` runs the threads: the

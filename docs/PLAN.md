@@ -24,7 +24,10 @@ disc 1 plays properly.
      clang's `-fno-strict-return` kept them): `cItemMgr::available`, `cEmWindow::SetBreakEsp`,
      `MercSysSetAddTime`;
    - MEM1 relocation: every fixed GameCube address constant `0x80xxxxxx..0x82xxxxxx` becomes
-     `RE4_GC(0x80xxxxxx)`, which adds the console's offset (below);
+     `RE4_GC(0x80xxxxxx)`, which adds the console's offset (below); the folded pointer checks
+     (`(u32) p - 0x80000000 <= 0x02FFFFFF`, in light.cpp, pl_class.cpp, trans.cpp, ss_item_draw.cpp, t_scroll.cpp)
+     get the moved span and the port's own memory, as `VALID_PTR` (missed until boot test 3: the room's light data
+     failed light.cpp's check and the first room crashed);
    - big-endian: the byte-order converters and swap helpers become no-ops, the patches that only exist for
      little-endian hosts are reverted.
 2. **Compile** everything with the xSDK's GCC (`powerpc-xsdk-elf`, `-mcpu=cell`). Its ABI is not SysV32 (64-bit
@@ -65,14 +68,19 @@ The image end must stay below 0x8BBD0000 (largest end known to start on hardware
   display's surface through VK_KHR_display, the loader linked in, float-only shaders for xost, the matrix indices as
   bytes). Shaders are compiled on the console the first time and cached in `game:\shaders`; a prebuilt bundle for the
   TEV set (vulkan4xenon's `v4x_shader_bundle`) would take that first-time stutter away.
-- Sound (done, untested): the core's 32 kHz stereo, resampled to xsdk's 48 kHz frames on a thread of its own.
-- Pads (done, untested): XamInputGetState -> the GameCube pad (A/B/X/Y, triggers, sticks, Z on RB/Back), rumble.
+- Sound (done, untested on hardware): the core's 32 kHz stereo, resampled to xsdk's 48 kHz frames on a thread of its
+  own.
+- Pads (done, untested on hardware): XamInputGetState -> the GameCube pad (A/B/X/Y, triggers, sticks, Z on RB/Back),
+  rumble. The mapping and the resampler are shared with the big-endian host (`core/include/l360_console_io.h`),
+  which drives a new game into the first area through them.
 - Memory card: a card image on the USB next to the XEX.
 
 ## Tests before a console build
 
 - Big-endian host: the same core built with `powerpc-linux-gnu` GCC, run headless under qemu-ppc with scripted
-  pads, logs and GX chunk dumps (boot, title, first room, a save, a movie).
+  pads, logs and GX chunk dumps (boot, title, first room, a save, a movie). Boot test 3 (2026-12-17): title -> New
+  Game -> the opening movie and events -> free in r100 at frame 806; the held stick moves the camera 15,700 units in
+  12 s, the right stick turns it; sound through the console's resampler throughout; no errors.
 - Renderer replay of the dumped chunks on the PC.
 
 ## The disc image

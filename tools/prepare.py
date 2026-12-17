@@ -70,6 +70,15 @@ PHYS_OR = re.compile(r"\bOS_BASE_(?:UN)?CACHED\s*[|+]\s*\(?\s*(0[xX][0-9a-fA-F]+
 BASE_CAST = re.compile(r"\(\s*(?:const\s+)?(?:volatile\s+)?[A-Za-z_][\w:]*(?:\s+[A-Za-z_]\w*)*\s*\*+\s*\)\s*\(?\s*"
                        r"(0[xX]80000000[uUlL]*)\b")
 HEX = re.compile(r"\b0[xX]([0-9a-fA-F]{8})([uUlL]*)\b")
+# The folded form of the game's pointer checks, `(u32) p - 0x80000000 <= 0x02FFFFFF` (valid) or `> 0x02FFFFFF`
+# (invalid): an offset from MEM1's GameCube start against its 48 MB span, so no literal address to move. Its own
+# copies in light.cpp (IN_RANGE: the room's light data at 0x846F0A80 failed it, the light manager stayed empty and
+# the first room crashed), pl_class.cpp, trans.cpp, ss_item_draw.cpp, t_scroll.cpp. They get the moved span and,
+# as VALID_PTR does, the port's own memory (re4_valid_port_ptr: the program's data and stacks).
+FOLDED = re.compile(r"\(u32\)\s*(\([^()]*\)|[A-Za-z_][\w.\[\]]*(?:->[A-Za-z_]\w*)*)\s*-\s*0[xX]80000000[uU]?\s*"
+                    r"(<=|>)\s*0[xX]0?2FFFFFF[uU]?\b")
+FOLDED_SPAN = "(RE4_GC(0x82FFFFFF) - 0x80000000)"
+FOLDED_DECL = 'extern "C" int re4_valid_port_ptr(const void* p); /* leon360: the folded pointer checks */\n'
 
 
 def log(msg):
@@ -160,6 +169,40 @@ def rewrite_mem1(tree: Path) -> tuple:
     return gc, phys
 
 
+def rewrite_folded_checks(tree: Path) -> int:
+    done = 0
+    files = {p for p in (tree / "src").rglob("*") if p.suffix in (".c", ".cpp", ".h", ".inc")}
+    for path in sorted(files):
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        code = code_only(text)
+        edits = []
+        for m in FOLDED.finditer(code):
+            x, op = text[m.start(1):m.end(1)], m.group(2)
+            if re.match(r"\s*\|\|\s*re4_valid_port_ptr", code[m.end():]):  # (pl_class.cpp: it has the port test)
+                new = f"(u32) {x} - 0x80000000 {op} {FOLDED_SPAN}"
+            elif op == "<=":
+                new = f"((u32) {x} - 0x80000000 <= {FOLDED_SPAN} || re4_valid_port_ptr((const void*) {x}))"
+            else:
+                new = f"((u32) {x} - 0x80000000 > {FOLDED_SPAN} && !re4_valid_port_ptr((const void*) {x}))"
+            edits.append((m.start(), m.end(), new))
+        if not edits:
+            continue
+        if path.suffix != ".cpp":
+            sys.exit(f"folded checks: {path.relative_to(tree)}: only C++ files are handled")
+        out, last = [], 0
+        for s0, e0, new in edits:
+            out.append(text[last:s0])
+            out.append(new)
+            last = e0
+        out.append(text[last:])
+        text = "".join(out)
+        if FOLDED_DECL not in text:
+            text = FOLDED_DECL + text
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+        done += len(edits)
+    return done
+
+
 def copy_port(ce4: Path, out: Path) -> int:
     port = out / "port"
     if port.exists():
@@ -222,6 +265,7 @@ def main() -> int:
     log(f"{rewrite_returns(tree)} explicit returns")
     gc, phys = rewrite_mem1(tree)
     log(f"MEM1: {gc} fixed addresses, {phys} low-memory physical addresses")
+    log(f"MEM1: {rewrite_folded_checks(tree)} folded pointer checks")
     log(f"port code copied, {copy_port(args.ce4, out)} leon360 patches applied")
     return 0
 

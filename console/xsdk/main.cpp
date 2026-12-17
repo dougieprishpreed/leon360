@@ -15,6 +15,7 @@
 //
 // The log is kept in memory and written when the game waits (no frame for 150 ms), at 512 KB, every 30 s at most, at
 // a fault and at the end: the USB drive serves the disc image too, one request at a time.
+#include "l360_console_io.h"
 #include "leon360_modules.h"
 #include "re4_runtime.h"
 
@@ -248,7 +249,8 @@ void* vsyncThread(void*)
 // ------------------------------------------------------------------------------------------------ the sound
 // The core's sound is 32 kHz stereo (re4_core_audio: it keeps about 60 ms ahead and follows the reader's clock, so
 // reading at the console's rate is all the matching there is). xsdk's output takes frames of 256 samples of six
-// channels at 48 kHz: the front pair from a linear resampling, three out for two in; the other four silent. A frame
+// channels at 48 kHz: the front pair from L360Resampler (l360_console_io.h, as the test host records it); the other
+// four silent. A frame
 // is made in a buffer of this thread and copied whole (the output's memory may be write-combined, where a stray
 // unaligned 64-bit store would stop the console: xsdk-stdio-and-edram-traps).
 void* soundThread(void*)
@@ -260,11 +262,9 @@ void* soundThread(void*)
         return 0;
     }
     const int kOut = XSDK_AUDIO_FRAME_SAMPLES;
-    const double step = 32000.0 / 48000.0;
-    static int16_t in[2 * (XSDK_AUDIO_FRAME_SAMPLES + 8)];  // the input not yet used up, from in[0]
+    static L360Resampler resampler;
     static float out[XSDK_AUDIO_FRAME_FLOATS];
-    int have = 0;        // stereo frames in `in`
-    double phase = 0.0;  // where the next output sample lies in `in`
+    resampler.reset();
     unsigned frames = 0;
     re4_log("leon360: sound out (48 kHz)");
     for (;;) {
@@ -277,26 +277,7 @@ void* soundThread(void*)
             re4_log("leon360: the sound stopped: 0x%08X", (unsigned) status);
             break;
         }
-        // this frame reads up to the sample after floor(phase + 255 step)
-        const int need = (int) (phase + (kOut - 1) * step) + 2;
-        if (need > have) {
-            re4_core_audio(in + 2 * have, need - have);
-            have = need;
-        }
-        float* left = out + XSDK_AUDIO_FRONT_LEFT * kOut;
-        float* right = out + XSDK_AUDIO_FRONT_RIGHT * kOut;
-        double at = phase;
-        for (int i = 0; i < kOut; i++, at += step) {
-            const int k = (int) at;
-            const float f = (float) (at - k);
-            const float l0 = in[2 * k], l1 = in[2 * k + 2], r0 = in[2 * k + 1], r1 = in[2 * k + 3];
-            left[i] = (l0 + (l1 - l0) * f) * (1.0f / 32768.0f);
-            right[i] = (r0 + (r1 - r0) * f) * (1.0f / 32768.0f);
-        }
-        const int used = (int) at;
-        memmove(in, in + 2 * used, (size_t) (have - used) * 2 * sizeof(int16_t));
-        have -= used;
-        phase = at - used;
+        resampler.run(out + XSDK_AUDIO_FRONT_LEFT * kOut, out + XSDK_AUDIO_FRONT_RIGHT * kOut, kOut);
         memcpy(frame, out, sizeof out);
         xsdk_audio_queue_frame();
         if (++frames % (48000 / 256 * 600) == 0) {
@@ -311,15 +292,8 @@ void* soundThread(void*)
 
 // ------------------------------------------------------------------------------------------------ the controller
 // The first connected controller as the GameCube's controller 1, every 8 ms (re4_core_pad; the game's PADRead takes
-// the newest). Buttons as the GameCube's in their places: A B X Y, Start, the D-pad; the triggers L and R (analog,
-// and their click past half way); the left bumper the L button, the right bumper and Back the Z button. The sticks at
-// the GameCube's raw scale (the game clamps them itself: dead zones, octagon). Rumble while the game drives the motor.
-int8_t stick(int v, int full)
-{
-    const int s = v * full / 32767;
-    return (int8_t) (s < -127 ? -127 : s > 127 ? 127 : s);
-}
-
+// the newest), mapped by l360_map_gamepad (l360_console_io.h, which the test host drives too). Rumble while the game
+// drives the motor.
 void* controllerThread(void*)
 {
     xsdk_thread_move(5);
@@ -349,26 +323,15 @@ void* controllerThread(void*)
         memset(&pad, 0, sizeof pad);
         if (connected) {
             const INPUT_GAMEPAD& g = state.gamepad;
-            uint16_t b = 0;
-            if (g.buttons & INPUT_GAMEPAD_DPAD_LEFT) b |= 0x0001;
-            if (g.buttons & INPUT_GAMEPAD_DPAD_RIGHT) b |= 0x0002;
-            if (g.buttons & INPUT_GAMEPAD_DPAD_DOWN) b |= 0x0004;
-            if (g.buttons & INPUT_GAMEPAD_DPAD_UP) b |= 0x0008;
-            if (g.buttons & (INPUT_GAMEPAD_RIGHT_SHOULDER | INPUT_GAMEPAD_BACK)) b |= 0x0010;  // Z
-            if (g.right_trigger > 128) b |= 0x0020;  // R
-            if (g.left_trigger > 128 || (g.buttons & INPUT_GAMEPAD_LEFT_SHOULDER)) b |= 0x0040;  // L
-            if (g.buttons & INPUT_GAMEPAD_A) b |= 0x0100;
-            if (g.buttons & INPUT_GAMEPAD_B) b |= 0x0200;
-            if (g.buttons & INPUT_GAMEPAD_X) b |= 0x0400;
-            if (g.buttons & INPUT_GAMEPAD_Y) b |= 0x0800;
-            if (g.buttons & INPUT_GAMEPAD_START) b |= 0x1000;
-            pad.buttons = b;
-            pad.stickX = stick(g.thumb_lx, 100);
-            pad.stickY = stick(g.thumb_ly, 100);
-            pad.substickX = stick(g.thumb_rx, 90);
-            pad.substickY = stick(g.thumb_ry, 90);
-            pad.triggerL = (g.buttons & INPUT_GAMEPAD_LEFT_SHOULDER) ? 255 : g.left_trigger;
-            pad.triggerR = g.right_trigger;
+            L360Gamepad x;
+            x.buttons = g.buttons;  // (XInput's bits, which L360_PAD_* are)
+            x.leftTrigger = g.left_trigger;
+            x.rightTrigger = g.right_trigger;
+            x.lx = g.thumb_lx;
+            x.ly = g.thumb_ly;
+            x.rx = g.thumb_rx;
+            x.ry = g.thumb_ry;
+            l360_map_gamepad(x, &pad);
         }
         re4_core_pad(&pad);
         // the motor: on while the game has it on and its frames go on (a paused game stops it)
