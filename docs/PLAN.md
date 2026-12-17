@@ -1,0 +1,84 @@
+# leon360 plan
+
+leon360 builds the Resident Evil 4 GameCube decompilation natively for the Xbox 360 (xSDK + vulkan4xenon).
+It starts from CubeEvil4 (the GPL port of the decompilation that plays the retail discs) and keeps its game
+patches, runtime and GX renderer; what changes is the platform: big-endian PowerPC, one statically linked XEX,
+the 360's address space, threads, files, sound, pads and a Vulkan-on-Xenos renderer.
+
+Disc 1 of the US release (G4BE08, disc 0) comes first. The three-disc set (GameCube discs 1 and 2) follows once
+disc 1 plays properly.
+
+## Inputs (fetched, never committed)
+
+| What | Where | Pin |
+|---|---|---|
+| CubeEvil4-Android (decompilation + port) | deps/CubeEvil4-Android | master 978a390b25cf6a33564ba1fe1da21a3ac5dc85c9 |
+| xSDK, vulkan4xenon, glslang, GCC 15.3 | WSL distro CTR360-XSDK, /opt/ctr360-xsdk | shared with the other ports |
+| The user's disc image | game/*.iso | G4BE08, disc 0, 1,459,978,240 bytes |
+
+## Build stages
+
+1. **Prepare** (`tools/prepare.py`): runs CubeEvil4's `port/tools/whole_prepare.py` (mechanical rewrites and the
+   ~270 game patches), then leon360's own steps on the prepared tree:
+   - explicit returns where the game falls off the end of a non-void function (GCC drops such paths at -O2;
+     clang's `-fno-strict-return` kept them): `cItemMgr::available`, `cEmWindow::SetBreakEsp`,
+     `MercSysSetAddTime`;
+   - MEM1 relocation: every fixed GameCube address constant `0x80xxxxxx..0x82xxxxxx` becomes
+     `RE4_GC(0x80xxxxxx)`, which adds the console's offset (below);
+   - big-endian: the byte-order converters and swap helpers become no-ops, the patches that only exist for
+     little-endian hosts are reverted.
+2. **Compile** everything with the xSDK's GCC (`powerpc-xsdk-elf`, `-mcpu=cell`). Its ABI is not SysV32 (64-bit
+   registers, 8-byte varargs slots, 4-byte `va_list`), so no clang ppc32 objects are mixed in.
+   Flags: `-O2 -fno-strict-aliasing -fwrapv -ffp-contract=off -fno-branch-count-reg
+   -fno-delete-null-pointer-checks -fno-aggressive-loop-optimizations -fpermissive`, plus the record-form
+   launcher (64-bit record forms on a 32-bit title).
+3. **Link** one XEX: the main program, the 114 REL modules linked in statically (each module `ld -r`'d and its
+   private symbols localised; `OSLink` finds a module in a static table instead of `dlopen`), the SDK, CRI
+   middleware, CubeEvil4's runtime and leon360's console platform.
+
+## Address map on the console
+
+The game tells its own data from offsets by bit 31 and keeps fixed buffers at fixed GameCube addresses.
+0x80000000..0x81FFFFFF belongs to the kernel on the 360, so MEM1 moves into the title's image:
+
+| Range | What |
+|---|---|
+| 0x82000000..0x83FFFFFF | XEX: code, read-only data, data (32 MB at most) |
+| `RE4_MEM1_ADDR` 0x84000000..0x86FFFFFF | MEM1, a NOBITS section at a fixed address (no file cost) |
+| 0x87000000.. | BSS (ARAM's 16 MB and the game's static tables) |
+
+`physical = virtual - 0x80000000` stays true (`OSPhysicalToCached` unchanged), so MEM1's physical range is
+0x04000000..0x06FFFFFF. MEM1 sits on a multiple of 64 MB: the runtime's emulation of the GameCube's 26-bit
+hardware registers masks addresses with 0x03FFFFFF, which still gives MEM1 offsets from 0 there; the converters
+that take the SDK's physical addresses fold 0x04000000.. onto them (patches/port/0001-mem1-in-image.patch).
+The image end must stay below 0x8BBD0000 (largest end known to start on hardware).
+
+## Console platform (console/)
+
+- `main`: hidden-free startup on the 360, log buffer (written at loads, never during play), fault handler
+  (RtlSetVectoredExceptionHandler) that writes the log and registers, big_alloc for large allocations.
+- Game thread: the Dolphin OS threads run as stackful contexts on one hardware thread (CubeEvil4's design),
+  switched by an xSDK-ABI context switch (`r14-r31` as 64-bit, `f14-f31`, `v20-v31`, CR, LR; r13 untouched).
+- Disc: read straight from the ISO through its FST (one open file; reads in large pieces, never 1 KB stdio).
+- Video: VBlank paced retraces, GX chunks to the render thread.
+- Renderer: CubeEvil4's GX core and Vulkan back end on vulkan4xenon (swapchain is colour-attachment only, 1280x720,
+  presented through a render pass; xost-safe generated shaders; a shader bundle for the TEV set).
+- Sound: the emulated DSP's 32 kHz stereo, resampled to the 360's 48 kHz on an audio thread.
+- Pads: XInput -> the GameCube pad (A/B/X/Y/triggers/sticks), rumble.
+- Memory card: a card image on the USB next to the XEX.
+
+## Tests before a console build
+
+- Big-endian host: the same core built with `powerpc-linux-gnu` GCC, run headless under qemu-ppc with scripted
+  pads, logs and GX chunk dumps (boot, title, first room, a save, a movie).
+- Renderer replay of the dumped chunks on the PC.
+
+## The disc image
+
+No converter: like dusklight-xenon, the console reads the player's own disc image as it is. The player puts a plain,
+full-size GameCube `.iso` of disc 1 in the folder with `default.xex`, under any name. The disc reader
+(patches/port/0002) opens each `.iso`/`.gcm` there and keeps the one whose header says Resident Evil 4 (`G4B?08`,
+the GameCube magic at 0x1C) and the disc number it wants. Then it reads each file at its place on the disc (FST word
+1). The GameCube's big-endian data needs no conversion. Compressed or trimmed images (`.rvz`, `.ciso`, `.nkit`) are
+not read: Dolphin's Convert File... turns them into a plain `.iso`. Discs 2 and 3 will be found the same way, once
+they are added.

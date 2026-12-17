@@ -1,0 +1,273 @@
+diff -ruN a/port/whole/include/re4_card_port.h b/port/whole/include/re4_card_port.h
+--- a/port/whole/include/re4_card_port.h	2026-12-16 18:51:27.620269800 -0500
++++ b/port/whole/include/re4_card_port.h	2026-12-16 18:51:30.379071100 -0500
+@@ -3,8 +3,8 @@
+  *
+  * - The OS low-memory bytes CARD reads (0x800030E3: card disabled by the
+  *   IPL, 0x800030C0: probe times) are declared only for the CodeWarrior
+- *   build (include/dolphin/os.h); MEM1 is at its GameCube address in the port
+- *   (runtime/mem1.cpp), so they are read there.
++ *   build (include/dolphin/os.h); they are read in the port's MEM1
++ *   (runtime/mem1.cpp; leon360: at RE4_MEM1_ADDR, so through RE4_GC).
+  * - CARDFormat stores the VI DTV status (__VIRegs[55], component cable) in
+  *   the card header; the port has no VI registers: a zero block stands in
+  *   (no component cable, as VIGetDTVStatus answers).
+@@ -15,8 +15,8 @@
+ 
+ #include <dolphin/hw_regs.h>
+ 
+-#define __gUnknown800030E3 (*(volatile unsigned char*) 0x800030E3)
+-#define __gUnknown800030C0 ((volatile int*) 0x800030C0)
++#define __gUnknown800030E3 (*(volatile unsigned char*) RE4_GC(0x800030E3))
++#define __gUnknown800030C0 ((volatile int*) RE4_GC(0x800030C0))
+ 
+ #undef __VIRegs
+ extern volatile unsigned short re4_card_vi_regs[64];  /* runtime/memcard.cpp */
+diff -ruN a/port/whole/runtime/aram.cpp b/port/whole/runtime/aram.cpp
+--- a/port/whole/runtime/aram.cpp	2026-12-16 18:51:27.761271300 -0500
++++ b/port/whole/runtime/aram.cpp	2026-12-16 18:51:30.513623200 -0500
+@@ -53,7 +53,12 @@
+     if (addr < RE4_MEM1_SIZE) {
+         return (unsigned char*) (unsigned long) (addr + RE4_MEM1_BASE);
+     }
+-    if (addr >= 0xC0000000u && addr < 0xC0000000u + RE4_MEM1_SIZE) {
++    // leon360: MEM1 at RE4_MEM1_ADDR; its physical addresses (virtual - 0x80000000) start at RE4_MEM1_PHYS, its
++    // uncached ones at 0xC0000000 + RE4_MEM1_PHYS
++    if (addr - RE4_MEM1_PHYS < RE4_MEM1_SIZE) {
++        return (unsigned char*) (unsigned long) (addr + 0x80000000u);
++    }
++    if (addr - (0xC0000000u + RE4_MEM1_PHYS) < RE4_MEM1_SIZE) {
+         return (unsigned char*) (unsigned long) (addr - 0x40000000u);
+     }
+     return (unsigned char*) (unsigned long) addr;
+diff -ruN a/port/whole/runtime/byte_order.cpp b/port/whole/runtime/byte_order.cpp
+--- a/port/whole/runtime/byte_order.cpp	2026-12-16 18:51:27.911826000 -0500
++++ b/port/whole/runtime/byte_order.cpp	2026-12-16 18:51:30.660200300 -0500
+@@ -9,6 +9,11 @@
+ 
+ void re4_swap32_words(void* p, unsigned bytes)
+ {
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    (void) p;
++    (void) bytes;
++    return;  // leon360: the host reads the disc's big-endian data as it is
++#endif
+     unsigned char* b = (unsigned char*) p;
+     for (unsigned i = 0; i + 4 <= bytes; i += 4) {
+         unsigned v;
+@@ -20,6 +25,11 @@
+ 
+ void re4_swap16_words(void* p, unsigned bytes)
+ {
++#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    (void) p;
++    (void) bytes;
++    return;  // leon360: the host reads the disc's big-endian data as it is
++#endif
+     unsigned char* b = (unsigned char*) p;
+     for (unsigned i = 0; i + 2 <= bytes; i += 2) {
+         unsigned char t = b[i];
+diff -ruN a/port/whole/runtime/core_api.cpp b/port/whole/runtime/core_api.cpp
+--- a/port/whole/runtime/core_api.cpp	2026-12-16 18:51:28.083411100 -0500
++++ b/port/whole/runtime/core_api.cpp	2026-12-16 18:51:30.847212200 -0500
+@@ -501,7 +501,7 @@
+     if (dladdr(base, &info) && info.dli_fbase) {
+         base = info.dli_fbase;
+     }
+-    if ((unsigned long) base < RE4_MEM1_BASE) {
++    if ((unsigned long) base < 0x80000000u) {  // (leon360: the program lies below MEM1)
+         char text[160];
+         snprintf(text, sizeof(text), "libre4_main loaded at %p, below 0x80000000: unsupported", base);
+         setMessage(text);
+diff -ruN a/port/whole/runtime/core_bridge.cpp b/port/whole/runtime/core_bridge.cpp
+--- a/port/whole/runtime/core_bridge.cpp	2026-12-16 18:51:28.106409800 -0500
++++ b/port/whole/runtime/core_bridge.cpp	2026-12-16 18:51:30.869213100 -0500
+@@ -63,7 +63,7 @@
+ bool inMem1(const void* p)
+ {
+     unsigned long a = (unsigned long) p;
+-    return a >= 0x80000000ul && a < 0x83000000ul;
++    return a >= RE4_GC(0x80000000ul) && a < RE4_GC(0x83000000ul);  // MEM1 (leon360: RE4_GC)
+ }
+ 
+ // A game structure (parts, model infos, model data) lies on a 4-byte boundary. While a room is torn
+diff -ruN a/port/whole/runtime/dof.cpp b/port/whole/runtime/dof.cpp
+--- a/port/whole/runtime/dof.cpp	2026-12-16 18:51:28.208597200 -0500
++++ b/port/whole/runtime/dof.cpp	2026-12-16 18:51:30.967214600 -0500
+@@ -179,7 +179,7 @@
+ bool inMem1(const void* p)
+ {
+     unsigned long a = (unsigned long) p;
+-    return a >= 0x80000000ul && a < 0x83000000ul;
++    return a >= RE4_GC(0x80000000ul) && a < RE4_GC(0x83000000ul);  // MEM1 (leon360: RE4_GC)
+ }
+ 
+ // The deepest camera depth of the joints of model m (cParts::mat, the world
+diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
+--- a/port/whole/runtime/gx_fifo.cpp	2026-12-16 18:51:28.900337500 -0500
++++ b/port/whole/runtime/gx_fifo.cpp	2026-12-16 18:51:31.667763600 -0500
+@@ -131,6 +131,11 @@
+ 
+ uint8_t* memory(uint32_t physical, uint32_t size)
+ {
++    // leon360: MEM1 at RE4_MEM1_ADDR (leon360_port.h), 64 MB aligned. The GP's 26-bit addresses still start at 0;
++    // the SDK's own physical ones (pointer & 0x3FFFFFFF, OSCachedToPhysical) start at RE4_MEM1_PHYS: fold them.
++    if (physical - RE4_MEM1_PHYS < RE4_MEM1_SIZE) {
++        physical -= RE4_MEM1_PHYS;
++    }
+     if (physical < RE4_MEM1_SIZE) {
+         if (size > RE4_MEM1_SIZE - physical) {
+             return nullptr;
+@@ -163,6 +168,11 @@
+ uint8_t* memorySpan(uint32_t physical, uint32_t* available)
+ {
+     *available = 0;
++    // leon360: MEM1 at RE4_MEM1_ADDR (leon360_port.h), 64 MB aligned. The GP's 26-bit addresses still start at 0;
++    // the SDK's own physical ones (pointer & 0x3FFFFFFF, OSCachedToPhysical) start at RE4_MEM1_PHYS: fold them.
++    if (physical - RE4_MEM1_PHYS < RE4_MEM1_SIZE) {
++        physical -= RE4_MEM1_PHYS;
++    }
+     if (physical < RE4_MEM1_SIZE) {
+         *available = RE4_MEM1_SIZE - physical;
+         return (uint8_t*) (uintptr_t) (RE4_MEM1_BASE + physical);
+@@ -188,7 +198,7 @@
+     if (address >= RE4_MEM1_BASE && address - RE4_MEM1_BASE < RE4_MEM1_SIZE) {
+         return memory(address - RE4_MEM1_BASE, size);
+     }
+-    if (address < kAliasBase + kAliasSlots * kAliasWindow) {
++    if (address < kAliasBase + kAliasSlots * kAliasWindow || address - RE4_MEM1_PHYS < RE4_MEM1_SIZE) {
+         return memory(address, size);  // physical
+     }
+     // a pointer to port memory outside MEM1 (it fits the word: 32-bit hosts,
+diff -ruN a/port/whole/runtime/instant_game.cpp b/port/whole/runtime/instant_game.cpp
+--- a/port/whole/runtime/instant_game.cpp	2026-12-16 18:51:29.047470700 -0500
++++ b/port/whole/runtime/instant_game.cpp	2026-12-16 18:51:31.813764000 -0500
+@@ -80,7 +80,7 @@
+ bool live(const void* p)
+ {
+     const unsigned long address = (unsigned long) p;
+-    return p && ((address >= 0x80000000ul && address < 0x83000000ul) || re4_valid_port_ptr(p));
++    return p && ((address >= RE4_GC(0x80000000ul) && address < RE4_GC(0x83000000ul)) || re4_valid_port_ptr(p));
+ }
+ 
+ bool shapeFits()
+diff -ruN a/port/whole/runtime/log.cpp b/port/whole/runtime/log.cpp
+--- a/port/whole/runtime/log.cpp	2026-12-16 18:51:29.141338600 -0500
++++ b/port/whole/runtime/log.cpp	2026-12-16 18:51:31.906763300 -0500
+@@ -367,7 +367,7 @@
+     unsigned ptr = base + word;
+     re4_log("formats: archive at 0x%08x (%u entries) read at index 0x%x, past its table: word 0x%08x as "
+             "on the GameCube, 0x%08x%s", base, count, no, word, ptr,
+-            ptr - 0x80000000u <= 0x02FFFFFFu ? "" : " (outside the game memory, VALID_PTR2 drops it)");
++            ptr - 0x80000000u <= RE4_GC(0x82FFFFFFu) - 0x80000000u ? "" : " (outside the game memory, VALID_PTR2 drops it)");
+ }
+ 
+ extern "C" void re4_stub_hit(const char* const* names, unsigned char* seen, int index)
+diff -ruN a/port/whole/runtime/mem1.cpp b/port/whole/runtime/mem1.cpp
+--- a/port/whole/runtime/mem1.cpp	2026-12-16 18:51:29.154338000 -0500
++++ b/port/whole/runtime/mem1.cpp	2026-12-16 18:51:31.920315400 -0500
+@@ -40,6 +40,15 @@
+     if (gMapped) {
+         return 1;
+     }
++#if defined(LEON360_HOST) || defined(LEON360_XSDK)
++    // leon360: MEM1 is a section of the program (core/runtime/l360_mem1.S), placed at RE4_MEM1_ADDR by the link
++    extern unsigned char l360_mem1[];
++    if ((unsigned long) l360_mem1 != RE4_MEM1_BASE) {
++        re4_log("MEM1: the program's section lies at %p, not 0x%08x: linked wrongly", (void*) l360_mem1,
++                RE4_MEM1_BASE);
++        return 0;
++    }
++#else
+     void* want = (void*) (unsigned long) RE4_MEM1_BASE;
+     // The Linux loader (host/loader.c) holds the range with an inaccessible
+     // placeholder of its own; then MEM1 replaces it.
+@@ -54,6 +63,7 @@
+         }
+         return 0;
+     }
++#endif
+     gMapped = true;
+ 
+     // Low-memory globals (OSBootInfo and the OS globals page), as the IPL and
+@@ -82,9 +92,10 @@
+     if (dladdr(addr, &info) && info.dli_fbase) {
+         base = info.dli_fbase;
+     }
+-    if ((unsigned long) base < RE4_MEM1_BASE) {
++    // (leon360: the program lies below MEM1; bit 31 is what the game tests)
++    if ((unsigned long) base < 0x80000000u) {
+         re4_log("%s loaded at %p, below 0x%08x: unsupported, the game tests bit 31 of its own addresses",
+-                what, base, RE4_MEM1_BASE);
++                what, base, 0x80000000u);
+         abort();
+     }
+     // 64 bit: the whole library inside the window (its last byte as well)
+diff -ruN a/port/whole/runtime/minimap.cpp b/port/whole/runtime/minimap.cpp
+--- a/port/whole/runtime/minimap.cpp	2026-12-16 18:51:29.271900300 -0500
++++ b/port/whole/runtime/minimap.cpp	2026-12-16 18:51:32.040918900 -0500
+@@ -64,7 +64,7 @@
+ bool live(const void* p)
+ {
+     const unsigned long a = (unsigned long) p;
+-    return p && ((a >= 0x80000000ul && a < 0x83000000ul) || re4_valid_port_ptr(p));
++    return p && ((a >= RE4_GC(0x80000000ul) && a < RE4_GC(0x83000000ul)) || re4_valid_port_ptr(p));
+ }
+ 
+ // What the room's floor is made of now: its pieces, their triangles and places.
+diff -ruN a/port/whole/runtime/re4_mem1_map.h b/port/whole/runtime/re4_mem1_map.h
+--- a/port/whole/runtime/re4_mem1_map.h	2026-12-16 18:51:29.899509600 -0500
++++ b/port/whole/runtime/re4_mem1_map.h	2026-12-16 18:51:32.670597400 -0500
+@@ -16,20 +16,23 @@
+  *                             the stand-ins' Ganado entries; from +0x4F0000 the pictures of berserker.cpp)
+  *   0x82C00000 .. 0x82F00000  a larger etc/core.das (the European release, patch 0117)
+  *   0x82F00000 .. 0x83000000  a larger SS/<lang>/option.dat (the European discs, patch 0121)
++
++ *
++ * leon360: the addresses are the GameCube's; RE4_GC (leon360_port.h) moves them to where MEM1 lies.
+  */
+ #ifndef RE4_MEM1_MAP_H
+ #define RE4_MEM1_MAP_H
+ 
+-#define RE4_MEM1_HEAP_END 0x826F4000u
++#define RE4_MEM1_HEAP_END RE4_GC(0x826F4000u)
+ #define RE4_MEM1_FST_ADDR RE4_MEM1_HEAP_END
+ #define RE4_MEM1_FST_MAX 0x0000C000u
+-#define RE4_MEM1_CHEAT_ADDR 0x82700000u
++#define RE4_MEM1_CHEAT_ADDR RE4_GC(0x82700000u)
+ #define RE4_MEM1_CHEAT_MAX 0x00500000u
+-#define RE4_MEM1_CORE_ALT_ADDR 0x82C00000u
++#define RE4_MEM1_CORE_ALT_ADDR RE4_GC(0x82C00000u)
+ #define RE4_MEM1_CORE_ALT_MAX 0x00300000u
+-#define RE4_MEM1_OPTION_ALT_ADDR 0x82F00000u
++#define RE4_MEM1_OPTION_ALT_ADDR RE4_GC(0x82F00000u)
+ #define RE4_MEM1_OPTION_ALT_MAX 0x00100000u
+-#define RE4_MEM1_END 0x83000000u
++#define RE4_MEM1_END RE4_GC(0x83000000u)
+ 
+ /* no overlaps, all below the end of MEM1 */
+ #if RE4_MEM1_FST_ADDR + RE4_MEM1_FST_MAX > RE4_MEM1_CHEAT_ADDR
+diff -ruN a/port/whole/runtime/re4_runtime.h b/port/whole/runtime/re4_runtime.h
+--- a/port/whole/runtime/re4_runtime.h	2026-12-16 18:51:29.925510900 -0500
++++ b/port/whole/runtime/re4_runtime.h	2026-12-16 18:51:32.698283200 -0500
+@@ -46,14 +46,16 @@
+ /* The game's entry point (src/game/main.cpp, renamed by patch 0008). */
+ int re4_game_main(void);
+ 
+-/* GameCube main RAM at its original address (mem1.cpp). 48 MB like a
+- * development console; the game itself assumes the 24 MB retail map. */
+-#define RE4_MEM1_BASE 0x80000000u
++/* GameCube main RAM (mem1.cpp). 48 MB like a
++ * development console; the game itself assumes the 24 MB retail map.
++ * leon360: at RE4_MEM1_ADDR (leon360_port.h), a section of the program; the
++ * game's fixed addresses move along (tools/prepare.py: RE4_GC). */
++#define RE4_MEM1_BASE RE4_MEM1_ADDR
+ #define RE4_MEM1_SIZE 0x03000000u
+ #define RE4_MEM1_RETAIL_SIZE 0x01800000u
+ /* OSGetArenaLo at boot: end of main.dol in the original (SystemMemInit halts
+  * above 0x8034FFFF). The DOL itself lives in libre4_main.so. */
+-#define RE4_MEM1_ARENA_LO 0x80300000u
++#define RE4_MEM1_ARENA_LO RE4_GC(0x80300000u)
+ /* The end of the game's heaps, the FST above them and the port's own places up to
+  * the end of MEM1 (since 1.1.0 one map for ILP32 and LP64; until then the heaps
+  * ended at 0x817F4000, on LP64 1 MB higher): re4_mem1_map.h. */

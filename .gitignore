@@ -1,0 +1,21 @@
+# Game data and anything made from it: never committed
+game/
+*.iso
+*.gcm
+*.rvz
+*.ciso
+*.dol
+*.rel
+# CubeEvil4 (with the decompilation) is checked out by the builder (deps.txt, docs/DEVELOPING.md): it holds
+# Capcom's, Nintendo's and CRI's code, which this repository does not carry
+deps/
+work/
+build/
+out/
+# Built console binaries and staged releases
+*.xex
+*.elf
+*.map
+stage/
+__pycache__/
+*.pyc

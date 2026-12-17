@@ -1,0 +1,304 @@
+// leon360 on the Xbox 360 (xSDK): the console host. The game core (CubeEvil4's runtime with the decompiled game,
+// tools/build.py --profile xsdk) runs on a thread of its own; this file starts it and gives it what the console has.
+//
+//   game:\default.xex
+//   game:\<any name>.iso   the player's disc 1, a plain GameCube image (dvd.cpp finds it by its header)
+//   game:\leon360.log      the core's log, replaced at each start
+//   game:\leon360.env      optional: KEY=VALUE lines set before the core starts (CubeEvil4's RE4_* switches)
+//   game:\memcard\         the memory card (CubeEvil4's memcard.cpp)
+//   default.log            the SDK's own log: a fault's report
+//
+// Not yet: the picture (CubeEvil4's GX renderer on vulkan4xenon), the sound and the pads. This build runs the game
+// without them, to check the start on the console: the disc image, main memory at its address, the fibers.
+//
+// The log is kept in memory and written when the game waits (no frame for 150 ms), at 512 KB, every 30 s at most, at
+// a fault and at the end: the USB drive serves the disc image too, one request at a time.
+#include "leon360_modules.h"
+#include "re4_runtime.h"
+
+#include <xsdk/kernel.h>
+#include <xsdk/log.h>
+#include <xsdk/thread.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef L360_COMMIT
+#define L360_COMMIT "unknown"
+#endif
+
+extern "C" void re4_vi_vsync(long long ns);
+extern "C" void re4_add_frame_hook(void (*hook)(unsigned));
+extern "C" int l360_log_write(int fd, const char* text, int length);
+
+namespace {
+
+const char* const kLog = "game:/leon360.log";
+
+long long monoNs()
+{
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void sleepNs(long long ns)
+{
+    if (ns <= 0) {
+        return;
+    }
+    timespec ts = {(time_t) (ns / 1000000000LL), (long) (ns % 1000000000LL)};
+    nanosleep(&ts, 0);
+}
+
+// ------------------------------------------------------------------------------------------------ the log
+// CubeEvil4's log.cpp formats each line and hands it here (patches/port/0003) instead of writing it to the file.
+const size_t kLogRing = 1u << 20;
+char gRing[kLogRing];
+size_t gRingUsed;
+int gRingFd = -1;
+pthread_mutex_t gRingLock = PTHREAD_MUTEX_INITIALIZER;
+volatile unsigned gFrame;
+volatile long long gFrameNs;
+volatile bool gGameStarted;
+unsigned gDropped;
+
+void writeAll(int fd, const char* p, size_t n)
+{
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) {
+            return;
+        }
+        p += w;
+        n -= (size_t) w;
+    }
+}
+
+// the lines held so far, to the drive (the lock held)
+void flushLocked()
+{
+    if (gRingFd >= 0 && gRingUsed > 0) {
+        writeAll(gRingFd, gRing, gRingUsed);
+        fsync(gRingFd);
+    }
+    gRingUsed = 0;
+}
+
+void* logThread(void*)
+{
+    long long last = monoNs();
+    for (;;) {
+        sleepNs(50 * 1000000LL);
+        const long long now = monoNs();
+        pthread_mutex_lock(&gRingLock);
+        const bool waiting = now - gFrameNs > 150 * 1000000LL;  // no frame for 150 ms: the game waits or loads
+        if (gRingUsed > 0 && (waiting || gRingUsed >= (512u << 10) || now - last > 30 * 1000000000LL)) {
+            flushLocked();
+            last = now;
+        }
+        pthread_mutex_unlock(&gRingLock);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------------------------------------------ faults
+// As the user's other xSDK ports do (forever360, isaac360): RtlSetVectoredExceptionHandler (xboxkrnl ordinal 0x36D),
+// given the handler as both arguments; the kernel calls it on the faulting thread with its first argument pointing
+// to {record, context}: IAR at 0x08, LR at 0x0C, r0-r31 as doublewords from 0x18. Only faults of the title's own code
+// are taken: a report to default.log, the core's held lines to leon360.log, and back to the dashboard. The build's
+// leon360.map names the addresses.
+volatile uint32_t gInFault;
+
+uint32_t rd32(uint32_t a)
+{
+    return *(volatile const uint32_t*) (uintptr_t) a;
+}
+
+uint32_t gpr(uint32_t ctx, unsigned r)
+{
+    return rd32(ctx + 0x18 + 8 * r + 4);
+}
+
+bool faultCode(uint32_t code)
+{
+    switch (code) {
+    case 0xC0000005u: case 0xC000001Du: case 0xC0000096u: case 0x80000002u: case 0x80000001u:
+    case 0xC0000094u: case 0xC0000095u: case 0xC00000FDu: case 0xC0000025u: case 0xC0000026u:
+        return true;
+    default:
+        return code >= 0xC000008Cu && code <= 0xC0000093u;  // floating point
+    }
+}
+
+int32_t faultHandler(uint32_t first, uint32_t, uint32_t, uint32_t)
+{
+    const uint32_t rec = rd32(first), ctx = rd32(first + 4);
+    const uint32_t code = rd32(rec), nparams = rd32(rec + 16);
+    const uint32_t p0 = nparams > 0 ? rd32(rec + 20) : 0, p1 = nparams > 1 ? rd32(rec + 24) : 0;
+    const uint32_t iar = rd32(ctx + 0x08), lr = rd32(ctx + 0x0C);
+    if (!faultCode(code) || !(iar < 0x80000000u || iar >= 0x82000000u)) {
+        return 0;  // the kernel's or XAM's own: searched on
+    }
+    if (__atomic_exchange_n(&gInFault, 1u, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    xsdk_log_write("fault: code %08X at %08X, lr %08X; %s %08X; hardware thread %u, frame %u", (unsigned) code,
+                   (unsigned) iar, (unsigned) lr, code == 0xC0000005u ? (p0 ? "a write to" : "a read of") : "parameter",
+                   (unsigned) (nparams > 1 ? p1 : p0), (unsigned) xsdk_thread_hardware_thread(), gFrame);
+    xsdk_log_write("fault: r1 %08X r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X",
+                   (unsigned) gpr(ctx, 1), (unsigned) gpr(ctx, 3), (unsigned) gpr(ctx, 4), (unsigned) gpr(ctx, 5),
+                   (unsigned) gpr(ctx, 6), (unsigned) gpr(ctx, 7), (unsigned) gpr(ctx, 8), (unsigned) gpr(ctx, 9),
+                   (unsigned) gpr(ctx, 10), (unsigned) gpr(ctx, 11));
+    // the back chain (each stwu keeps the caller's frame at 0, its LR at 4 of the caller's frame)
+    uint32_t frame = gpr(ctx, 1);
+    for (int i = 0; i < 12 && frame >= 0x00070000u && frame < 0x7FFF0000u && !(frame & 3); ++i) {
+        uint32_t next = rd32(frame);
+        if (next <= frame || next - frame > 0x100000u || next >= 0x7FFF0000u) {
+            break;
+        }
+        xsdk_log_write("fault: frame %08X returns to %08X", (unsigned) next, (unsigned) rd32(next + 4));
+        frame = next;
+    }
+    // the core's held lines (no lock: the faulting thread may hold it)
+    if (gRingFd >= 0 && gRingUsed > 0 && gRingUsed <= kLogRing) {
+        writeAll(gRingFd, gRing, gRingUsed);
+        fsync(gRingFd);
+    }
+    xsdk_log_write("fault: ending the title");
+    xsdk_log_close();
+    XamLoaderTerminateTitle();
+    return 0;
+}
+
+void installFaultHandler()
+{
+    HANDLE kernel = 0;
+    void* set = 0;
+    const uint32_t err = XexGetModuleHandle("xboxkrnl.exe", &kernel);
+    if (err != 0 || XexGetProcedureAddress(kernel, 0x36D, &set) < 0 || !set) {
+        xsdk_log_write("fault: no RtlSetVectoredExceptionHandler (0x%08X): faults stay silent", (unsigned) err);
+        return;
+    }
+    typedef uint32_t (*SetHandler)(uint32_t first, uint32_t handler);
+    const uint32_t h = (uint32_t) (uintptr_t) faultHandler;
+    ((SetHandler) set)(h, h);
+}
+
+// ------------------------------------------------------------------------------------------------ the game
+// game:\leon360.env: KEY=VALUE lines (# starts a comment), for CubeEvil4's switches on the console
+void readEnvironment()
+{
+    FILE* f = fopen("game:/leon360.env", "r");
+    if (!f) {
+        return;
+    }
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        char* end = line + strcspn(line, "\r\n");
+        *end = 0;
+        char* eq = strchr(line, '=');
+        if (line[0] == '#' || !eq || eq == line) {
+            continue;
+        }
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        re4_log("leon360: %s=%s (leon360.env)", line, eq + 1);
+    }
+    fclose(f);
+}
+
+void frameHook(unsigned frame)
+{
+    gFrame = frame;
+    gFrameNs = monoNs();
+    if (frame % 1800 == 0 && frame > 0) {
+        re4_log("leon360: frame %u", frame);
+    }
+}
+
+// the GameCube's video interrupt at 59.94 Hz (no picture yet: a clock stands in for the display's)
+void* vsyncThread(void*)
+{
+    const double period = 1e9 * 1001.0 / 60000.0;
+    const long long t0 = monoNs();
+    for (long long k = 1;; k++) {
+        const long long at = t0 + (long long) (k * period);
+        sleepNs(at - monoNs());
+        re4_vi_vsync(at);
+    }
+    return 0;
+}
+
+void* gameThread(void*)
+{
+    gGameStarted = true;
+    const int ret = re4_os_run(re4_game_main);
+    re4_log("leon360: re4_game_main returned %d", ret);
+    return 0;
+}
+
+}  // namespace
+
+// log.cpp's file writes (patches/port/0003): held until the log thread writes them. Before the game's first frame
+// they are written at once (a start that stops early still leaves its lines).
+extern "C" int l360_log_write(int fd, const char* text, int length)
+{
+    if (length <= 0) {
+        return length;
+    }
+    pthread_mutex_lock(&gRingLock);
+    if (fd != gRingFd) {
+        flushLocked();
+        gRingFd = fd;
+    }
+    if (gFrame == 0) {
+        writeAll(fd, text, (size_t) length);
+    } else if (gRingUsed + (size_t) length <= kLogRing) {
+        memcpy(gRing + gRingUsed, text, (size_t) length);
+        gRingUsed += (size_t) length;
+    } else {
+        gDropped++;  // the ring is full: dropped, never written during play
+    }
+    pthread_mutex_unlock(&gRingLock);
+    return length;
+}
+
+int main()
+{
+    installFaultHandler();
+    unlink(kLog);
+    re4_log_file(kLog);
+    re4_log("leon360 %s: Xbox 360 (xSDK), hardware thread %u; main memory at 0x%08X", L360_COMMIT,
+            (unsigned) xsdk_thread_hardware_thread(), (unsigned) RE4_MEM1_ADDR);
+    readEnvironment();
+    re4_set_data_dir("game:");
+    l360_modules_init();
+    re4_add_frame_hook(frameHook);
+    gFrameNs = monoNs();
+    pthread_t t;
+    pthread_create(&t, 0, logThread, 0);
+    pthread_create(&t, 0, vsyncThread, 0);
+    // the core on a thread with a large stack (its OS threads run on fibers with their own: stack_context.cpp)
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 4u << 20);
+    pthread_t game;
+    if (pthread_create(&game, &attr, gameThread, 0) != 0) {
+        gameThread(0);
+    } else {
+        pthread_join(game, 0);
+    }
+    pthread_mutex_lock(&gRingLock);
+    flushLocked();
+    pthread_mutex_unlock(&gRingLock);
+    xsdk_log_close();
+    return 0;
+}

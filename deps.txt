@@ -1,0 +1,4 @@
+# The checkouts leon360 is built against (docs/DEVELOPING.md)
+CubeEvil4-Android  https://github.com/Andiweli/CubeEvil4-Android  978a390b25cf6a33564ba1fe1da21a3ac5dc85c9
+xsdk               https://github.com/xenosworks/xsdk               9e6de98  (console/xsdk/deps.sh, with console/xsdk/patches)
+vulkan4xenon       https://github.com/xenosworks/vulkan4xenon       the CTR360-XSDK distro's /opt/ctr360-xsdk/vulkan4xenon

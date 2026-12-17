@@ -1,0 +1,211 @@
+diff -ruN a/port/src/stack_context.cpp b/port/src/stack_context.cpp
+--- a/port/src/stack_context.cpp	2026-12-16 19:09:34.097047800 -0500
++++ b/port/src/stack_context.cpp	2026-12-16 19:09:34.279637000 -0500
+@@ -18,6 +18,26 @@
+ struct Transfer { void* context; void* data; };
+ extern "C" Transfer jump_fcontext(void* to, void* data);
+ extern "C" void* make_fcontext(void* stackTop, std::size_t size, void (*entry)(Transfer));
++#elif defined(LEON360_XSDK)
++// leon360, the Xbox 360 (xSDK): its own switch for the Xenon's ABI (leon360
++// core/runtime/l360_fcontext.S: the 64-bit non-volatile registers, f14-f31 and
++// v20-v31; r13, the core's PCR, stays the running thread's). Boost's interface,
++// with the context that switched over handed back through a pointer rather
++// than in a returned structure. The stacks come from the heap: no mmap, and
++// the title's memory is committed, so there are no guard pages.
++#include <cerrno>
++#include <cstdint>
++#include <malloc.h>
++struct Transfer { void* context; void* data; };
++extern "C" void* l360_jump_fcontext(void* to, void* data, void** from);
++extern "C" void* l360_make_fcontext(void* stackTop, std::size_t size, void (*entry)(Transfer));
++static inline Transfer jump_fcontext(void* to, void* data) {
++    void* from = nullptr;
++    void* got = l360_jump_fcontext(to, data, &from);
++    return Transfer{from, got};
++}
++#define make_fcontext l360_make_fcontext
++#define MAP_FAILED ((void*) -1)
+ #elif defined(__linux__)
+ // Linux x86 test builds of the whole-program port: glibc ucontext.
+ #define RE4_UCONTEXT 1
+@@ -29,7 +49,7 @@
+ #else
+ #error "A tested stack context backend is required for this platform"
+ #endif
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(LEON360_XSDK)
+ // The whole-program port on 64 bit (port/whole/runtime/game_window.cpp): game
+ // code keeps addresses of its locals in 32 bits, so its stacks come from the
+ // window below 4 GB. Weak: other users of this file map anywhere.
+@@ -119,6 +139,18 @@
+ #ifdef _WIN32
+         context = CreateFiberEx(bytes, bytes, FIBER_FLAG_FLOAT_SWITCH, start, this);
+         if (!context) throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "CreateFiberEx");
++#elif defined(LEON360_XSDK)
++        std::fegetenv(&floatingPoint);
++        const auto usable = (bytes + 4095) & ~static_cast<std::size_t>(4095);
++        mapping = memalign(4096, usable);
++        if (!mapping) {
++            mapping = MAP_FAILED;
++            throw std::runtime_error("no memory for a stack");
++        }
++        mappingBytes = usable;
++        stackBottom = mapping;
++        stackBytes = usable;
++        context = make_fcontext(static_cast<char*>(mapping) + usable, usable, start);
+ #else
+         std::fegetenv(&floatingPoint);
+         const auto rawPage = sysconf(_SC_PAGESIZE);
+@@ -164,6 +196,8 @@
+     ~Impl() {
+ #ifdef _WIN32
+         DeleteFiber(context);
++#elif defined(LEON360_XSDK)
++        if (mapping != MAP_FAILED) free(mapping);
+ #else
+ #ifdef RE4_ASAN
+         if (stackBottom) __asan_unpoison_memory_region(stackBottom, stackBytes);
+diff -ruN a/port/whole/runtime/core_api.cpp b/port/whole/runtime/core_api.cpp
+--- a/port/whole/runtime/core_api.cpp	2026-12-16 19:09:34.135991300 -0500
++++ b/port/whole/runtime/core_api.cpp	2026-12-16 19:09:34.315559500 -0500
+@@ -17,7 +17,9 @@
+ #include <strings.h>
+ #include <pthread.h>
+ #include <sys/mman.h>
++#ifndef LEON360_XSDK
+ #include <sys/syscall.h>
++#endif
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -155,7 +157,11 @@
+ 
+ void* gameThread(void*)
+ {
++#ifdef LEON360_XSDK
++    gGameTid = (int) (uintptr_t) pthread_self();  // leon360: the xSDK's thread
++#else
+     gGameTid = (int) syscall(SYS_gettid);
++#endif
+     re4_log("core: starting the game");
+     int ret = re4_os_run(gEntry);
+     char text[64];
+diff -ruN a/port/whole/runtime/dolphin_os.cpp b/port/whole/runtime/dolphin_os.cpp
+--- a/port/whole/runtime/dolphin_os.cpp	2026-12-16 19:09:34.153992400 -0500
++++ b/port/whole/runtime/dolphin_os.cpp	2026-12-16 19:09:34.332744500 -0500
+@@ -118,7 +118,13 @@
+         // device's local time
+         time_t now = time(0);
+         struct tm local;
++#ifdef LEON360_XSDK
++        // leon360: newlib's struct tm has no zone; the Xbox 360's clock is the console's own
++        long zone = 0;
++        (void) local;
++#else
+         long zone = localtime_r(&now, &local) ? local.tm_gmtoff : 0;
++#endif
+         gTimeOffset = (OSTime) (now + zone - kEpoch2000) * kTimerClock - monotonicTicks();
+         gTimeOffsetSet = true;
+     }
+@@ -163,7 +169,16 @@
+     tm.tm_mday = td->mday;
+     tm.tm_mon = td->mon;
+     tm.tm_year = td->year - 1900;
++#ifdef LEON360_XSDK
++    // leon360: newlib has no timegm; days from the civil date (UTC, the proleptic Gregorian calendar)
++    long y = tm.tm_year + 1900 - (tm.tm_mon < 2), era = (y >= 0 ? y : y - 399) / 400;
++    long yoe = y - era * 400, mp = (tm.tm_mon + 10) % 12;
++    long doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + tm.tm_mday - 1;
++    long long days = (long long) era * 146097 + doe - 719468;
++    OSTime secs = (OSTime) (days * 86400 + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec) - kEpoch2000;
++#else
+     OSTime secs = (OSTime) timegm(&tm) - kEpoch2000;
++#endif
+     return secs * kTimerClock + (OSTime) td->msec * (kTimerClock / 1000) +
+            (OSTime) td->usec * (kTimerClock / 1000000);
+ }
+diff -ruN a/port/whole/runtime/log.cpp b/port/whole/runtime/log.cpp
+--- a/port/whole/runtime/log.cpp	2026-12-16 19:09:34.172514200 -0500
++++ b/port/whole/runtime/log.cpp	2026-12-16 19:09:34.353743400 -0500
+@@ -59,6 +59,10 @@
+ off_t gFileLimit = kFileLimit;
+ std::string gFilePath;
+ 
++#ifdef LEON360_XSDK
++extern "C" int l360_log_write(int fd, const char* text, int length);
++#endif
++
+ void writeLine(const char* text, int length)
+ {
+     // "10-21 14:03:07.512 " as logcat's time
+@@ -85,7 +89,13 @@
+             return;
+         }
+     }
++#ifdef LEON360_XSDK
++    // leon360: held in memory by the console host (console/xsdk/main.cpp), written when the game waits: the USB
++    // drive also serves the disc image
++    if (l360_log_write(gFile, line, n) == n) {
++#else
+     if (write(gFile, line, (size_t) n) == n) {
++#endif
+         gFileSize += n;
+     }
+ }
+diff -ruN a/port/whole/runtime/os_thread.cpp b/port/whole/runtime/os_thread.cpp
+--- a/port/whole/runtime/os_thread.cpp	2026-12-16 19:09:34.199512600 -0500
++++ b/port/whole/runtime/os_thread.cpp	2026-12-16 19:09:34.382601000 -0500
+@@ -29,7 +29,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ #include <unistd.h>
+-#if !defined(__ANDROID__)
++#if !defined(__ANDROID__) && !defined(LEON360_XSDK)  // leon360: the xSDK's newlib has no backtrace
+ #include <execinfo.h>
+ #define RE4_WAIT_TRACE_SUPPORTED 1
+ #endif
+diff -ruN a/port/whole/runtime/re4_cpu_info.h b/port/whole/runtime/re4_cpu_info.h
+--- a/port/whole/runtime/re4_cpu_info.h	2026-12-16 19:09:34.248723900 -0500
++++ b/port/whole/runtime/re4_cpu_info.h	2026-12-16 19:09:34.435749500 -0500
+@@ -15,7 +15,14 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#ifdef LEON360_XSDK
++#include <pthread.h>
++#ifndef CLOCK_THREAD_CPUTIME_ID
++#define CLOCK_THREAD_CPUTIME_ID CLOCK_MONOTONIC  // leon360: the xSDK keeps no CPU time per thread; the clock stands in
++#endif
++#else
+ #include <sys/syscall.h>
++#endif
+ #include <time.h>
+ #include <unistd.h>
+ 
+@@ -276,7 +283,11 @@
+ // the calling thread's id (as the system's tools and the performance hint name it)
+ inline int ThreadId()
+ {
++#ifdef LEON360_XSDK
++    return static_cast<int>(reinterpret_cast<uintptr_t>(pthread_self()));  // leon360: the xSDK's thread
++#else
+     return static_cast<int>(syscall(SYS_gettid));
++#endif
+ }
+ 
+ // The cores KeepOffSlowCores gave the calling thread (KeepOnFastCores puts it back there).
+diff -ruN a/port/whole/runtime/watch.cpp b/port/whole/runtime/watch.cpp
+--- a/port/whole/runtime/watch.cpp	2026-12-16 19:09:34.262306800 -0500
++++ b/port/whole/runtime/watch.cpp	2026-12-16 19:09:34.450418300 -0500
+@@ -18,9 +18,11 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
++#ifndef LEON360_XSDK  // leon360: Linux only, like the watchpoints themselves
+ #include <sys/ioctl.h>
+ #include <sys/syscall.h>
+ #include <ucontext.h>
++#endif
+ #include <unistd.h>
+ 
+ #if defined(__linux__) && __has_include(<linux/hw_breakpoint.h>)

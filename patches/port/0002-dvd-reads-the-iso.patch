@@ -1,0 +1,286 @@
+diff -ruN a/port/whole/runtime/dvd.cpp b/port/whole/runtime/dvd.cpp
+--- a/port/whole/runtime/dvd.cpp	2026-12-16 19:04:52.861643600 -0500
++++ b/port/whole/runtime/dvd.cpp	2026-12-16 19:04:52.922743100 -0500
+@@ -30,8 +30,10 @@
+ #include <string.h>
+ #include <strings.h>
+ #include <dirent.h>
++#include <unistd.h>  // leon360: pread (the disc image)
+ 
+ #include <atomic>
++#include <mutex>
+ 
+ namespace {
+ 
+@@ -113,6 +115,7 @@
+     u32* parent;              // per entry: parent directory index
+     char** pack;              // per entry: the language pack's file read instead (applyPack), else 0
+     bool packJapanese;        // the pack applied is for the Japanese slot (SS/jpn from it, lookup)
++    FILE* iso;                // leon360: the disc image the files are read from (root names it), else 0
+ };
+ 
+ Disc gDiscs[2];
+@@ -158,6 +161,133 @@
+     return be32(d.fst + i * 12 + k * 4);
+ }
+ 
++// leon360: the player's own disc images, read as they are (nothing is extracted): plain, full-size GameCube .iso files
++// in the data folder (the console's: the one with default.xex), found by their headers, whatever their names; the data
++// path may also name the .iso of disc 1 itself. One open file per disc, read with pread at the file's place on the
++// disc (FST word 1): no shared file position, and no stdio buffer (the xSDK's newlib refills 1 KB per USB request).
++
++// A GameCube image of this game's disc `no`: the disc magic at 0x1C, the game id "G4B?08" (any release), the disc
++// number at 6.
++bool isoOfDisc(const char* path, int no)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) {
++        return false;
++    }
++    unsigned char h[0x20];
++    const bool ok = fread(h, 1, sizeof(h), f) == sizeof(h) && be32(h + 0x1C) == 0xC2339F3Du && memcmp(h, "G4B", 3) == 0 &&
++                    h[4] == '0' && h[5] == '8' && h[6] == (unsigned char) no;
++    fclose(f);
++    return ok;
++}
++
++bool isoPathOf(int no, char* out, size_t size)
++{
++    size_t n = strlen(gDataDir);
++    if (n > 4 && strcasecmp(gDataDir + n - 4, ".iso") == 0) {
++        snprintf(out, size, "%s", gDataDir);
++        if (isoOfDisc(out, no)) {
++            return true;
++        }
++        // the other disc beside it
++        const char* slash = strrchr(gDataDir, '/');
++        char folder[1024];
++        snprintf(folder, sizeof(folder), "%.*s", slash ? (int) (slash - gDataDir) : 1, slash ? gDataDir : ".");
++        DIR* dir = opendir(folder);
++        for (struct dirent* e = dir ? readdir(dir) : 0; e; e = readdir(dir)) {
++            size_t len = strlen(e->d_name);
++            if (len > 4 && strcasecmp(e->d_name + len - 4, ".iso") == 0) {
++                snprintf(out, size, "%s/%s", folder, e->d_name);
++                if (isoOfDisc(out, no)) {
++                    closedir(dir);
++                    return true;
++                }
++            }
++        }
++        if (dir) {
++            closedir(dir);
++        }
++        return false;
++    }
++    DIR* dir = opendir(gDataDir);
++    for (struct dirent* e = dir ? readdir(dir) : 0; e; e = readdir(dir)) {
++        size_t len = strlen(e->d_name);
++        if (len > 4 && (strcasecmp(e->d_name + len - 4, ".iso") == 0 || strcasecmp(e->d_name + len - 4, ".gcm") == 0)) {
++            snprintf(out, size, "%s/%s", gDataDir, e->d_name);
++            if (isoOfDisc(out, no)) {
++                closedir(dir);
++                return true;
++            }
++        }
++    }
++    if (dir) {
++        closedir(dir);
++    }
++    return false;
++}
++
++// In pieces of 256 KB: one long read holds the console's USB drive and keeps the sound's streams from it. A disc
++// image is under 1.5 GB, inside the 32-bit file offsets of the xSDK's pread.
++bool isoRead(const Disc& d, u32 at, void* dst, u32 length)
++{
++    if ((unsigned long long) at + length > 0x7FFFFFFFu) {
++        return false;
++    }
++    const int fd = fileno(d.iso);
++    unsigned char* out = (unsigned char*) dst;
++    while (length > 0) {
++        const u32 piece = length < (256u << 10) ? length : (256u << 10);
++        const ssize_t got = pread(fd, out, piece, (off_t) at);
++        if (got <= 0) {
++            return false;
++        }
++        out += got;
++        at += (u32) got;
++        length -= (u32) got;
++    }
++    return true;
++}
++
++// The disc header (the first 0x440 bytes: boot.bin of an extracted disc) and the FST it points to.
++bool openIso(Disc& d, unsigned char** boot, u32* bootSize)
++{
++    d.iso = fopen(d.root, "rb");
++    if (!d.iso) {
++        return false;
++    }
++    unsigned char* b = (unsigned char*) malloc(0x440);
++    bool ok = b && isoRead(d, 0, b, 0x440) && be32(b + 0x1C) == 0xC2339F3Du;  // the GameCube disc magic
++    const u32 fstOffset = ok ? be32(b + 0x424) : 0, fstSize = ok ? be32(b + 0x428) : 0;
++    if (ok && fstSize > 0 && fstSize <= 0x100000) {
++        d.fst = (unsigned char*) malloc(fstSize);
++        ok = d.fst && isoRead(d, fstOffset, d.fst, fstSize);
++        d.fstSize = fstSize;
++    } else {
++        ok = false;
++    }
++    if (!ok) {
++        re4_log("DVD: %s is not a GameCube disc image", d.root);
++        free(b);
++        free(d.fst);
++        d.fst = 0;
++        fclose(d.iso);
++        d.iso = 0;
++        return false;
++    }
++    *boot = b;
++    *bootSize = 0x440;
++    return true;
++}
++
++// koreanOf for a disc image: main.dol lies at the header's word 0x420
++bool koreanOfIso(const Disc& d, const unsigned char* boot)
++{
++    const u32 dol = be32(boot + 0x420);
++    unsigned char w[2][4] = {};
++    return isoRead(d, dol + 0x14b7c, w[0], 4) && isoRead(d, dol + 0x29cd4, w[1], 4) && be32(w[0]) == 0x3BC00001u &&
++           be32(w[1]) == 0x3BE00001u;
++}
++
+ unsigned char* readWhole(const char* path, u32* size)
+ {
+     FILE* f = fopen(path, "rb");
+@@ -461,6 +591,9 @@
+     free(d.pack);
+     free(d.fst);
+     free(d.parent);
++    if (d.iso) {
++        fclose(d.iso);
++    }
+     memset(&d, 0, sizeof(d));
+ }
+ 
+@@ -471,31 +604,46 @@
+         return true;
+     }
+     char path[1200];
+-    snprintf(d.root, sizeof(d.root), "%s/disc0", gDataDir);
+-    int first = isDirectory(d.root) ? 0 : 1;  // the app's folders: disc1, disc2
+-    snprintf(d.root, sizeof(d.root), "%s/disc%d", gDataDir, no + first);
+-    if (!isDirectory(d.root)) {
+-        if (no != 0) {
++    u32 bootSize = 0;
++    unsigned char* boot = 0;
++    if (isoPathOf(no, d.root, sizeof(d.root))) {  // leon360: the disc image
++        snprintf(path, sizeof(path), "%s", d.root);
++        if (!openIso(d, &boot, &bootSize)) {
++            return false;
++        }
++    } else {
++        snprintf(d.root, sizeof(d.root), "%s/disc0", gDataDir);
++        int first = isDirectory(d.root) ? 0 : 1;  // the app's folders: disc1, disc2
++        snprintf(d.root, sizeof(d.root), "%s/disc%d", gDataDir, no + first);
++        if (!isDirectory(d.root)) {
++            if (no != 0) {
++                return false;
++            }
++            snprintf(d.root, sizeof(d.root), "%s", gDataDir);
++        }
++        snprintf(path, sizeof(path), "%s/sys/fst.bin", d.root);
++        d.fst = readWhole(path, &d.fstSize);
++        if (!d.fst) {
+             return false;
+         }
+-        snprintf(d.root, sizeof(d.root), "%s", gDataDir);
+-    }
+-    snprintf(path, sizeof(path), "%s/sys/fst.bin", d.root);
+-    d.fst = readWhole(path, &d.fstSize);
+-    if (!d.fst) {
+-        return false;
+     }
+     if (!parseFst(d)) {
+         re4_log("DVD: %s is not a valid file system table", path);
+         free(d.fst);
+         free(d.parent);
++        free(boot);
+         d.fst = 0;
+         d.parent = 0;
++        if (d.iso) {
++            fclose(d.iso);
++            d.iso = 0;
++        }
+         return false;
+     }
+-    u32 bootSize = 0;
+-    snprintf(path, sizeof(path), "%s/sys/boot.bin", d.root);
+-    unsigned char* boot = readWhole(path, &bootSize);
++    if (!d.iso) {
++        snprintf(path, sizeof(path), "%s/sys/boot.bin", d.root);
++        boot = readWhole(path, &bootSize);
++    }
+     memset(d.id, 0, sizeof(d.id));
+     if (boot && bootSize >= sizeof(d.id)) {
+         memcpy(d.id, boot, sizeof(d.id));
+@@ -506,8 +654,8 @@
+         d.id[6] = (unsigned char) no;
+         d.release = RE4_DISC_DEBUG;
+     }
++    d.korean = d.release == RE4_DISC_RETAIL_JP && (d.iso ? boot && koreanOfIso(d, boot) : koreanOf(d.root));
+     free(boot);
+-    d.korean = d.release == RE4_DISC_RETAIL_JP && koreanOf(d.root);
+     applyPack(d, no);
+     d.loaded = true;
+     re4_log("DVD: disc %d: %s, %u FST entries, %s%s", no, d.root, d.count, releaseName(d.release),
+@@ -734,6 +882,24 @@
+     }
+     char path[2048];
+     entryPath(*d, (u32) entry, path, sizeof(path));
++    if (d->iso && !(d->pack && d->pack[entry])) {
++        // leon360: from the disc image. Beyond the file's end the port returns zeros, as below.
++        const u32 fileLength = word(*d, (u32) entry, 2);
++        u32 got = (u32) offset < fileLength ? fileLength - (u32) offset : 0;
++        if (got > (u32) length) {
++            got = (u32) length;
++        }
++        if (got && !isoRead(*d, word(*d, (u32) entry, 1) + (u32) offset, dst, got)) {
++            re4_log("DVD: %s: cannot read 0x%x bytes at 0x%x of the disc image", path, (unsigned) got,
++                    (unsigned) offset);
++            noteProblem(*d, path, "cannot be read from the disc image");
++            return -1;
++        }
++        if (got < (u32) length) {
++            memset((char*) dst + got, 0, (size_t) length - got);
++        }
++        return length;
++    }
+     FILE* f = fopen(path, "rb");
+     if (!f) {
+         re4_log("DVD: cannot open %s", path);
+@@ -991,10 +1157,19 @@
+     char path[1400];
+     entryPath(*d, (u32) entry, path, sizeof(path));
+     unsigned char head[0x440];
+-    FILE* f = fopen(path, "rb");
+-    size_t got = f ? fread(head, 1, sizeof(head), f) : 0;
+-    if (f) {
+-        fclose(f);
++    size_t got = 0;
++    if (d->iso && !(d->pack && d->pack[entry])) {  // leon360: from the disc image
++        const u32 length = word(*d, (u32) entry, 2);
++        got = length < sizeof(head) ? length : sizeof(head);
++        if (!isoRead(*d, word(*d, (u32) entry, 1), head, (u32) got)) {
++            got = 0;
++        }
++    } else {
++        FILE* f = fopen(path, "rb");
++        got = f ? fread(head, 1, sizeof(head), f) : 0;
++        if (f) {
++            fclose(f);
++        }
+     }
+     if (got < 0x440 || be32(head + 0x20) != 0) {
+         return 0;  // no part table with the body first: the game's read reports it
