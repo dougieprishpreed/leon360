@@ -8,7 +8,7 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, and plays from the title into the first area with the right picture, but still well below full speed. The build after that test has much lighter graphics and has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
+**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, and plays from the logos and title into the first area with the right picture, close to full speed once past the opening part. Still to fix: hitches and a slow spell early on, the new-game movie's sound and picture, and a white screen by some window light. The build after that test goes after those and has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
 
 ## Picture
 
@@ -31,7 +31,7 @@ Where the console can't keep up, the game leaves out a picture now and then rath
 
 Make a folder on the console's drive (for example `Apps\leon360`) and put `default.xex` and your disc 1 `.iso` in it. The `.iso` can have any name: leon360 finds it by its contents. Start `default.xex` from your dashboard.
 
-While leon360 is being tested, it saves a few pictures of what it shows, and two of the GameCube's frames, into a `shots` folder next to `default.xex`. Each one costs a short pause.
+While leon360 is being tested, pressing both sticks in (the left and right stick clicks together) saves what is on the screen, and the GameCube frame behind it, into a `shots` folder next to `default.xex`, for when something looks wrong. Each one costs a short pause.
 
 Nothing is converted or extracted: the console reads the disc image as it is.
 

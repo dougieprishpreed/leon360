@@ -307,8 +307,36 @@ static bool plausible(float v)
     return v == v && v < 1e7f && v > -1e7f;
 }
 
+// L360_GX_HASHES=file (with L360_GX_CHECK=1): a line per chunk taken, its sequence, flags and a hash of its ops,
+// vertices, indices and blob, so two runs (RE4_VI_FAST=1: no clock in the game's pace) can be compared chunk for chunk:
+// the GX decoder on the game's thread against its own thread (patches/port/0009)
+static FILE* gGxHashes;
+
+static uint64_t fnvBytes(uint64_t h, const void* data, size_t n)
+{
+    const uint8_t* p = (const uint8_t*) data;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ p[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+static void hashChunk(const Re4GxChunk* c)
+{
+    uint64_t h = 1469598103934665603ull;
+    h = fnvBytes(h, c->ops, (size_t) c->opWords * 4);
+    h = fnvBytes(h, c->vertices, c->vertexBytes);
+    h = fnvBytes(h, c->indices, (size_t) c->indexCount * 2);
+    h = fnvBytes(h, c->blob, c->blobBytes);
+    fprintf(gGxHashes, "%u %08x %u %u %u %016llx\n", (unsigned) c->sequence, (unsigned) c->flags,
+            (unsigned) c->opWords, (unsigned) c->vertexBytes, (unsigned) c->blobBytes, (unsigned long long) h);
+}
+
 static void checkChunk(const Re4GxChunk* c)
 {
+    if (gGxHashes) {
+        hashChunk(c);
+    }
     const uint32_t* w = c->ops;
     const uint32_t* end = c->ops + c->opWords;
     while (w < end) {
@@ -462,6 +490,12 @@ int main(int argc, char** argv)
     }
     if (const char* check = getenv("L360_GX_CHECK")) {
         gGxCheck = *check == '1';
+    }
+    if (const char* hashes = getenv("L360_GX_HASHES")) {
+        gGxHashes = gGxCheck && *hashes ? fopen(hashes, "w") : 0;
+        if (gGxHashes) {
+            setvbuf(gGxHashes, 0, _IOLBF, 0);  // the run ends in _exit
+        }
     }
     re4_add_frame_hook(frameHook);
     pthread_t t;

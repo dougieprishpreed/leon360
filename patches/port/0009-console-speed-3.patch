@@ -1,0 +1,497 @@
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_vk.cpp b/port/android-decomp/app/src/main/cpp/gx_vk.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-18 09:18:23.669479487 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-18 09:18:23.689145287 -0500
+@@ -130,6 +130,9 @@
+   std::uint64_t serial = 0;  // of the recording it holds (VkRenderer::serial)
+   bool uploads = false;  // the upload command buffer has commands
+   std::vector<Block> uniform, vertex, staging;
++  // (leon360) staging in the CPU's cached memory for the levels the GPU can't draw a copy into: vulkan4xenon tiles
++  // those on the CPU at submit, reading write-combined staging at about 40 MB/s but cached memory at the cache's speed
++  std::vector<Block> cachedStaging;
+   std::vector<VkDescriptorPool> pools;  // combined image samplers (the GX textures, the fixed passes)
+   std::size_t pool = 0;
+   std::uint32_t poolSets = 0;
+@@ -691,7 +694,7 @@
+   }
+   Frame &F() { return frames[cur]; }
+ 
+-  bool MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Block *b) {
++  bool MakeBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Block *b, bool cached = false) {
+     auto bci = Make<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+     bci.size = size;
+     bci.usage = usage;
+@@ -702,7 +705,8 @@
+     auto mai = Make<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+     mai.allocationSize = req.size;
+     mai.memoryTypeIndex = vk.MemoryType(req.memoryTypeBits,
+-                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
++                                        cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0);
+     if (mai.memoryTypeIndex == ~0u || !Check(vkAllocateMemory(dev, &mai, nullptr, &b->memory), "vkAllocateMemory")) {
+       vkDestroyBuffer(dev, b->buffer, nullptr);
+       b->buffer = VK_NULL_HANDLE;
+@@ -749,7 +753,7 @@
+   }
+   // room for `bytes` in the frame's blocks of a kind: its block and offset (a new block when the last is full)
+   bool Alloc(std::vector<Block> &blocks, VkDeviceSize bytes, VkDeviceSize align, VkBufferUsageFlags usage,
+-             std::size_t *block, VkDeviceSize *offset, bool ubo = false) {
++             std::size_t *block, VkDeviceSize *offset, bool ubo = false, bool cached = false) {
+     if (!blocks.empty()) {
+       Block &b = blocks.back();
+       const VkDeviceSize at = (b.used + align - 1) / align * align;
+@@ -761,7 +765,7 @@
+       }
+     }
+     Block b;
+-    if (!MakeBuffer(std::max(kBlockBytes, bytes * 2), usage, &b) || (ubo && !MakeUboSet(b)))
++    if (!MakeBuffer(std::max(kBlockBytes, bytes * 2), usage, &b, cached) || (ubo && !MakeUboSet(b)))
+       return false;
+     b.used = bytes;
+     blocks.push_back(b);
+@@ -966,7 +970,7 @@
+     f.serial = ++serial;
+     if (!continuing) {
+       // the frame's blocks from the start; extra blocks of a heavy frame go
+-      for (std::vector<Block> *list : {&f.uniform, &f.vertex, &f.staging}) {
++      for (std::vector<Block> *list : {&f.uniform, &f.vertex, &f.staging, &f.cachedStaging}) {
+         while (list->size() > 1) {
+           FreeBuffer(list->back());
+           list->pop_back();
+@@ -3934,14 +3938,22 @@
+     const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+     std::size_t b = 0;
+     VkDeviceSize at = 0;
+-    if (!Alloc(f.staging, bytes, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b, &at))
++#ifdef LEON360_FLOAT_TEV
++    // (leon360) the other levels and the small textures the CPU tiles at submit: from cached memory (Frame)
++    std::vector<Block> &blocks = f.cachedStaging;
++    if (!Alloc(blocks, bytes, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b, &at, false, true))
++      return;
++#else
++    std::vector<Block> &blocks = f.staging;
++    if (!Alloc(blocks, bytes, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b, &at))
+       return;
+-    std::memcpy(f.staging[b].map + at, rgba, bytes);
++#endif
++    std::memcpy(blocks[b].map + at, rgba, bytes);
+     VkBufferImageCopy region{};
+     region.bufferOffset = at;
+     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+     region.imageExtent = {w, h, 1};
+-    vkCmdCopyBufferToImage(f.upload, f.staging[b].buffer, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vkCmdCopyBufferToImage(f.upload, blocks[b].buffer, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+   }
+   // an HD replacement (GxCore::UploadHd): its ETC2 / EAC levels as they are; 0 without the device's ETC2 (the
+   // game's texture stays)
+@@ -5836,7 +5848,7 @@
+       for (auto &t : f.trash)
+         t();
+       f.trash.clear();
+-      for (std::vector<Block> *list : {&f.uniform, &f.vertex, &f.staging})
++      for (std::vector<Block> *list : {&f.uniform, &f.vertex, &f.staging, &f.cachedStaging})
+         for (Block &b : *list)
+           FreeBuffer(b);
+       for (VkDescriptorPool p : f.pools)
+diff -ruN a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
+--- a/port/whole/runtime/gx_decode.cpp	2026-12-18 09:18:23.693986187 -0500
++++ b/port/whole/runtime/gx_decode.cpp	2026-12-18 09:18:23.702062087 -0500
+@@ -268,7 +268,15 @@
+ // re4_core_gx_notify: the core process's server takes a chunk as soon as it is queued
+ std::atomic<void (*)(void)> gNotify(nullptr);
+ std::atomic<long long> gLastPoll(0);
++#ifdef LEON360_XSDK
++// leon360: the console's render thread never stops taking chunks, so a picture that takes long (a room's textures
++// uploaded in one chunk) is only slow, not a renderer gone. At 1 s, the decoder dropped its queue and started over
++// with every texture again, whose upload took over a second again: boot test 7 ran 3 pictures a second for a minute,
++// until the inventory's few textures broke the circle. A minute: a renderer that really hangs.
++const long long kStallMs = 60000;
++#else
+ const long long kStallMs = 1000;
++#endif
+ 
+ int gCurrent = -1;  // slot being filled (core thread); -1: not recording
+ int gPending = -1;  // slot waiting for the game's VIFlush (kPending); -1: none
+@@ -653,6 +661,8 @@
+ u64 gListBytes;                       // display list bytes read since the last log line
+ re4cpu::ThreadUse gCoreUse;           // processor time of the core thread per chunk, its kind of core
+ long long gChunkCpuAt;                // the core thread's processor time at the last chunk's end (coreCpuUs)
++// leon360 (patch 0009, the decoder's thread): its time in feed, the game's waits for it (re4gx::sync)
++std::atomic<u32> gDecoderBusyUs(0), gSyncWaits(0), gSyncWaitUs(0);
+ 
+ // A display copy ends the chunk: queue it, start the next one if a renderer
+ // still takes chunks. Waits while every slot is queued or being read.
+@@ -689,6 +699,14 @@
+                     (double) gFifoBytes / 1024.0 / 600.0, (double) gListBytes / 1024.0 / 600.0,
+                     (double) gFifoVertices / 600.0, use, gJobCount / 600.0,
+                     gJobMicros.exchange(0) / 1000.0 / 600.0, gJobsOn ? gWorkers : 0, gJobInline / 600.0);
++            if (re4gx::decoderThread > 0) {
++                const u32 waits = gSyncWaits.exchange(0);
++                const u32 waitUs = gSyncWaitUs.exchange(0);
++                re4_log("GX decoder thread: busy %.1f ms a chunk; the game waited for it %.1f times a chunk, %.2f ms "
++                        "each",
++                        gDecoderBusyUs.exchange(0) / 1000.0 / 600.0, waits / 600.0,
++                        waits ? waitUs / 1000.0 / waits : 0.0);
++            }
+             gJobCount = gJobInline = 0;
+             gIdleAt = idle;
+             gTimedChunks = 0;
+@@ -2813,6 +2831,200 @@
+ 
+ }  // namespace re4gx
+ 
++// leon360 (patch 0009): the decoder on a thread of its own (RE4_GX_DECODER_THREAD=1, console/xsdk/main.cpp's
++// default). Boot test 7's game thread spent most of a drawn frame in Render, which decoded every command and display
++// list as it was written (the host profile: command(), feed and drain were 40 % of the game thread's instructions),
++// so the Xbox 360 ran 25 game frames a second and showed 15 pictures. Now the game thread only queues the bytes in
++// a ring, and the decoder works through them while the game runs its logic and its models, as the GameCube's
++// graphics processor does with its FIFO. The game waits for it where it waited for the graphics processor: in
++// OSSleepThread (GXDrawDone), at VIFlush, before a display list is recorded (the decoder may still read the memory)
++// and where the port reads the decoder's state (re4_gx_bp and the like). The vertex jobs already read the game's
++// arrays that late (until the display copy), so the game's memory holds still long enough. A retrace delivers the
++// interrupts of what the decoder finished so far, without waiting (gx_fifo.cpp).
++namespace {
++
++const u32 kRingBytes = 4u << 20;     // a picture's commands are 100 to 250 KB (boot test 7)
++const u32 kPublishBytes = 1024;      // the decoder sees the bytes in steps this long (and at every wait)
++u8* gRing;
++u32 gRingPos;                        // game thread: bytes queued
++u32 gRingShown;                      // game thread: bytes the decoder may take (gRingWritten)
++u32 gRingRoom;                       // game thread: the ring is full at this position (from gRingDone)
++alignas(64) std::atomic<u32> gRingWritten(0);
++alignas(64) std::atomic<u32> gRingDone(0);       // decoder: fed and drained
++alignas(64) std::atomic<int> gDecoderSleeping(0);
++std::mutex gRingMutex;
++std::condition_variable gRingCv;
++
++extern "C" void l360_gx_decoder_started(void) __attribute__((weak));
++
++void* decoderMain(void*)
++{
++    pthread_setname_np(pthread_self(), "re4-gx-decoder");
++    if (l360_gx_decoder_started) {
++        l360_gx_decoder_started();
++    }
++    u32 done = 0;
++    for (;;) {
++        const u32 written = gRingWritten.load(std::memory_order_acquire);
++        if (written == done) {
++            // the game's bytes come in bursts: awake for 0.1 ms before sleeping
++            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
++            bool found = false;
++            while (!found) {
++                for (int i = 0; i < 64 && !found; i++) {
++                    cpuRelax();
++                    found = gRingWritten.load(std::memory_order_relaxed) != done;
++                }
++                if (!found && std::chrono::steady_clock::now() > until) {
++                    break;
++                }
++            }
++            if (!found) {
++                std::unique_lock<std::mutex> lock(gRingMutex);
++                gDecoderSleeping.store(1);
++                gRingCv.wait(lock, [done] { return gRingWritten.load() != done; });
++                gDecoderSleeping.store(0);
++            }
++            continue;
++        }
++        const u32 at = done & (kRingBytes - 1);
++        const u32 n = written - done;
++        const u32 first = n < kRingBytes - at ? n : kRingBytes - at;
++        const auto from = std::chrono::steady_clock::now();
++        re4gx::feed(gRing + at, first);
++        if (n > first) {
++            re4gx::feed(gRing, n - first);
++        }
++        done = written;
++        gDecoderBusyUs.fetch_add((u32) std::chrono::duration_cast<std::chrono::microseconds>(
++                                     std::chrono::steady_clock::now() - from)
++                                     .count(),
++                                 std::memory_order_relaxed);
++        gRingDone.store(done, std::memory_order_release);
++    }
++    return 0;
++}
++
++// Game thread: what was queued, for the decoder to take (seq_cst: pairs with its sleeping flag)
++void publishRing()
++{
++    gRingShown = gRingPos;
++    gRingWritten.store(gRingPos);
++    if (gDecoderSleeping.load()) {
++        std::lock_guard<std::mutex> lock(gRingMutex);
++        gRingCv.notify_one();
++    }
++}
++
++void waitRoom(u32 n)
++{
++    publishRing();
++    for (;;) {
++        gRingRoom = gRingDone.load(std::memory_order_acquire) + kRingBytes;
++        if ((int32_t) (gRingRoom - (gRingPos + n)) >= 0) {
++            return;
++        }
++        std::this_thread::yield();
++    }
++}
++
++}  // namespace
++
++namespace re4gx {
++
++int decoderThread = -1;
++
++bool decideDecoderThread()
++{
++    if (decoderThread >= 0) {
++        return decoderThread != 0;
++    }
++    const char* v = getenv("RE4_GX_DECODER_THREAD");
++    decoderThread = v && *v == '1' ? 1 : 0;
++    if (decoderThread) {
++        gRing = (u8*) malloc(kRingBytes);
++        pthread_attr_t attr;
++        pthread_attr_init(&attr);
++        pthread_attr_setstacksize(&attr, 1u << 20);
++        pthread_t t;
++        if (!gRing || pthread_create(&t, &attr, decoderMain, 0) != 0) {
++            free(gRing);
++            gRing = nullptr;
++            decoderThread = 0;
++        } else {
++            pthread_detach(t);
++            gRingRoom = kRingBytes;
++        }
++        pthread_attr_destroy(&attr);
++    }
++    re4_log("GX: the commands decoded %s", decoderThread ? "on a thread of their own (RE4_GX_DECODER_THREAD=1)"
++                                                         : "on the game's thread as it writes them");
++    return decoderThread != 0;
++}
++
++void queue(const uint8_t* bytes, size_t n)
++{
++    if ((int32_t) (gRingRoom - (gRingPos + (u32) n)) < 0) {
++        waitRoom((u32) n);
++    }
++    const u32 at = gRingPos & (kRingBytes - 1);
++    u8* to = gRing + at;
++    if (at + n <= kRingBytes) {
++        if (n == 4) {
++            to[0] = bytes[0];
++            to[1] = bytes[1];
++            to[2] = bytes[2];
++            to[3] = bytes[3];
++        } else if (n == 1) {
++            to[0] = bytes[0];
++        } else {
++            memcpy(to, bytes, n);
++        }
++    } else {
++        for (size_t i = 0; i < n; i++) {
++            gRing[(gRingPos + (u32) i) & (kRingBytes - 1)] = bytes[i];
++        }
++    }
++    gRingPos += (u32) n;
++    if (gRingPos - gRingShown >= kPublishBytes) {
++        publishRing();
++    }
++}
++
++void kick()
++{
++    if (decoderThread > 0 && gRingPos != gRingShown) {
++        publishRing();
++    }
++}
++
++void sync()
++{
++    if (decoderThread <= 0) {
++        drain();
++        return;
++    }
++    if (gRingDone.load(std::memory_order_acquire) == gRingPos) {
++        return;
++    }
++    publishRing();
++    const auto from = std::chrono::steady_clock::now();
++    for (int spins = 0; gRingDone.load(std::memory_order_acquire) != gRingPos; spins++) {
++        if (spins < 256) {
++            cpuRelax();
++        } else {
++            std::this_thread::yield();
++        }
++    }
++    gSyncWaits.fetch_add(1, std::memory_order_relaxed);
++    gSyncWaitUs.fetch_add((u32) std::chrono::duration_cast<std::chrono::microseconds>(
++                              std::chrono::steady_clock::now() - from)
++                              .count(),
++                          std::memory_order_relaxed);
++}
++
++}  // namespace re4gx
++
+ extern "C" {
+ 
+ // The app menu's "Force Performance" (core_api.cpp re4_core_set_fast_cores): 1 the game thread off
+@@ -2827,6 +3039,7 @@
+ {
+     // the chunk being recorded carries the mark; the next one starts over, so
+     // that the app can keep it (and those after it) as files of their own
++    re4gx::sync();  // leon360: the decoder's thread done with what came before (patch 0009)
+     if (Chunk* c = chunk()) {
+         c->view.flags |= RE4_GX_CHUNK_MARK;
+     }
+@@ -2923,7 +3136,7 @@
+ // made before it is shown, or held when the VI stays on the other XFB.
+ void re4_gx_vi_flush(void)
+ {
+-    re4gx::drain();
++    re4gx::sync();
+     std::lock_guard<std::mutex> lock(gMutex);
+     publishPendingLocked();
+ }
+@@ -2945,7 +3158,7 @@
+ // writes memory a draw before read).
+ void re4_gx_wait_jobs(void)
+ {
+-    re4gx::drain();
++    re4gx::sync();
+     re4gx::finishJobs();
+ }
+ 
+@@ -2970,7 +3183,7 @@
+ // Tests (runtime_tests.cpp, gx_probe.cpp): what the GP has seen.
+ void re4_gx_stats(unsigned out[11])
+ {
+-    re4gx::drain();
++    re4gx::sync();
+     re4gx::finishJobs();
+     const u32 v[11] = {gStats.bytes, gStats.commands, gStats.bp, gStats.cp, gStats.xf, gStats.xfIndexed,
+                        gStats.draws, gStats.vertices, gStats.calls, gStats.unknown, gStats.dlBytes};
+@@ -2982,7 +3195,7 @@
+ // vertices.
+ void re4_gx_stats2(unsigned out[9])
+ {
+-    re4gx::drain();
++    re4gx::sync();
+     re4gx::finishJobs();
+     const u32 v[9] = {gStats.xfbCopies, gStats.texCopies, gStats.tlutLoads, gStats.textures, gStats.textureBytes,
+                       gStats.chunks, gStats.dropped, gStats.hostLists, gStats.skipped};
+@@ -2991,13 +3204,13 @@
+ 
+ unsigned re4_gx_bp(unsigned reg)
+ {
+-    re4gx::drain();
++    re4gx::sync();
+     return gGp.bp[reg & 0xFF];
+ }
+ 
+ unsigned re4_gx_xf(unsigned address)
+ {
+-    re4gx::drain();
++    re4gx::sync();
+     u32* slot = xfSlot(address);
+     return slot ? *slot : 0;
+ }
+diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
+--- a/port/whole/runtime/gx_fifo.cpp	2026-12-18 09:18:23.705812187 -0500
++++ b/port/whole/runtime/gx_fifo.cpp	2026-12-18 09:18:23.713233187 -0500
+@@ -20,6 +20,7 @@
+ #include "gx_internal.h"
+ #include "re4_runtime.h"
+ 
++#include <atomic>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <string.h>
+@@ -109,20 +110,37 @@
+     gPiSet = gPi[5];
+ }
+ 
++// leon360 (patch 0009): bytes queued for the decoder's thread since the game last wrote memory as a display list
++bool gQueued;
++
+ void put(const u8* bytes, int n)
+ {
+     if (linked()) {
++        if (re4gx::decoderThread < 0) {
++            re4gx::decideDecoderThread();
++        }
++        if (re4gx::decoderThread > 0) {
++            re4gx::queue(bytes, (size_t) n);
++            gQueued = true;
++            return;
++        }
+         re4gx::feed(bytes, (size_t) n);
+     } else {
++        if (gQueued) {
++            // a list is recorded: the decoder may still read the memory it goes to (an earlier call of it)
++            gQueued = false;
++            re4gx::sync();
++        }
+         toMemory(bytes, n);
+     }
+ }
+ 
+ // --- the PE -------------------------------------------------------------------
+ 
+-bool gPendingFinish;
+-bool gPendingToken;
+-u16 gToken;
++// leon360 (patch 0009): set by the decoder, which may run on a thread of its own; taken by the game's thread
++std::atomic<bool> gPendingFinish(false);
++std::atomic<bool> gPendingToken(false);
++std::atomic<u16> gToken(0);
+ bool gDelivering;
+ 
+ }  // namespace
+@@ -533,14 +551,18 @@
+         return;
+     }
+     gDelivering = true;
+-    re4gx::drain();
+-    if (gPendingToken) {
+-        gPendingToken = false;
+-        gPe[7] = gToken;
++    if (re4gx::decoderThread > 0 && re4_os_in_interrupt()) {
++        // leon360 (patch 0009): a retrace delivers what the decoder's thread finished so far, as the GameCube's
++        // graphics processor had what it had; the CPU's waits (OSSleepThread: GXDrawDone) wait for all of it
++        re4gx::kick();
++    } else {
++        re4gx::sync();
++    }
++    if (gPendingToken.exchange(false)) {
++        gPe[7] = gToken.load();
+         re4_os_hw_interrupt(0x12);  // __OS_INTERRUPT_PI_PE_TOKEN
+     }
+-    if (gPendingFinish) {
+-        gPendingFinish = false;
++    if (gPendingFinish.exchange(false)) {
+         re4_os_hw_interrupt(0x13);  // __OS_INTERRUPT_PI_PE_FINISH
+     }
+     gDelivering = false;
+diff -ruN a/port/whole/runtime/gx_internal.h b/port/whole/runtime/gx_internal.h
+--- a/port/whole/runtime/gx_internal.h	2026-12-18 09:18:23.716499687 -0500
++++ b/port/whole/runtime/gx_internal.h	2026-12-18 09:18:23.724956687 -0500
+@@ -42,6 +42,18 @@
+ // memory the GP read may change (a display list recorded over it).
+ void finishJobs();
+ 
++// leon360 (patch 0009): the decoder on a thread of its own (gx_decode.cpp). decoderThread: -1 not decided yet (the
++// first command decides, decideDecoderThread: RE4_GX_DECODER_THREAD=1), 0 the game's thread decodes as it writes
++// (feed), 1 the game thread queues the bytes (queue) and a thread decodes them.
++extern int decoderThread;
++bool decideDecoderThread();
++void queue(const uint8_t* bytes, size_t n);
++// The decoder's thread gets what was queued so far, without waiting.
++void kick();
++// Waits until the decoder has worked through everything queued (drain() without the thread): before the game reads
++// what the GP did, or changes memory it may still read.
++void sync();
++
+ }  // namespace re4gx
+ 
+ #endif

@@ -12,6 +12,7 @@
 // Every EFB pass covers the whole EFB (RE4_GX_VK_PART=0, console/xsdk/main.cpp), as dusklight-xenon's renderer draws;
 // boot test 4 drew most EFB passes on a part of the EFB, and its 3D stayed black.
 //
+// Both off unless leon360.env asks (boot test 8: a play build; boot test 7's shots and dumps were its first hitches):
 // L360_SHOTS="900,2700" (picture numbers; 0: none): those pictures are read back and saved to game:\shots as BMPs, the
 // display copy as drawn (-xfb) and as presented on the screen (-screen), and their brightness logged; each costs the
 // render thread about half a second, the USB write runs on a thread of its own.
@@ -21,6 +22,7 @@
 // 10 MB; re4_gx_frame_io.h's file, in the console's byte order), with the shots of the same picture.
 // tools/gx_pictures.sh draws it on the PC, so a picture wrong on the console tells wrong data (wrong on the PC too)
 // from a wrong draw (right on the PC).
+// Both sticks pressed in: the same for the next picture, whenever the player sees something wrong (up to 20 a run).
 //
 // A GX program's shaders cost three steps the first time: CubeEvil4 writes their GLSL and glslang makes SPIR-V of it,
 // then vulkan4xenon has xost make Xenos microcode of that. Both results are kept on the USB: the microcode by
@@ -58,6 +60,10 @@ extern "C" long re4_trace_free_at(void);
 extern "C" void re4_gx_mark(void);
 // a function the game thread calls at each of its frames (pad.cpp)
 extern "C" void re4_add_frame_hook(void (*hook)(unsigned));
+// the game's GXPeekZ (gx_fifo.cpp): peeks answered from the renderer's depth map, answered "far" (no map yet, or one
+// too old for too long), pictures that asked for a map; peeks answered "hidden" (a map of an older view)
+extern "C" void re4_gx_peek_stats(unsigned int* answered, unsigned int* far, unsigned int* marked);
+extern "C" unsigned int re4_gx_peek_hidden(void);
 namespace re4gx {
 // the Vulkan renderer's SPIR-V store opened (gx_vk.cpp, patches/port/0007)
 void VkOpenSpirvStore(const std::string& folder);
@@ -119,7 +125,7 @@ const char* const kShotFolder = "game:/shots";
 
 bool shotWanted(unsigned picture)
 {
-    static const char* list = getenv("L360_SHOTS") ? getenv("L360_SHOTS") : "900,2700,5400,9000";
+    static const char* list = getenv("L360_SHOTS") ? getenv("L360_SHOTS") : "0";
     for (const char* p = list; *p;) {
         char* end = 0;
         const unsigned long n = strtoul(p, &end, 10);
@@ -220,14 +226,32 @@ void saveShot(const char* kind, unsigned picture, std::vector<uint8_t>& rgba, un
     pthread_attr_destroy(&attr);
 }
 
-// ---- GX dumps of chosen frames after the player became free (L360_DUMPS)
+// ---- GX dumps of chosen frames after the player became free (L360_DUMPS), and on the player's request
 std::vector<unsigned> gDumpFrames;     // set before the game starts
 size_t gDumpNext;                      // the game thread's
 std::atomic<int> gDumpAsked(0);        // the game thread marked a chunk: the render thread dumps the next full one
+std::atomic<int> gCaptureAsked(0);     // both sticks pressed in (console/xsdk/main.cpp's controller thread)
+unsigned gCaptures;                    // the game thread's: captures made (at most kMostCaptures a run)
+const unsigned kMostCaptures = 20;     // ~10 MB each on the USB
 
-// The game thread, at each frame: the chosen frames after the player became free mark the chunk
+// The game thread, at each frame: a capture the player asked for, and the chosen frames after the player became
+// free, mark the chunk
 void dumpFrameHook(unsigned frame)
 {
+    if (gCaptureAsked.exchange(0)) {
+        if (gDumpAsked.load() || gCaptures >= kMostCaptures) {
+            re4_log("leon360: capture at game frame %u not made (%s)", frame,
+                    gDumpAsked.load() ? "the one before still being saved" : "20 made in this run already");
+            return;
+        }
+        gCaptures++;
+        re4_log("leon360: capture %u asked for at game frame %u (both sticks pressed in): the next picture is kept as a "
+                "GX dump with its shots in game:\\shots",
+                gCaptures, frame);
+        re4_gx_mark();
+        gDumpAsked.store(1);
+        return;
+    }
     if (gDumpNext >= gDumpFrames.size()) {
         return;
     }
@@ -245,7 +269,7 @@ void dumpFrameHook(unsigned frame)
 std::vector<unsigned> dumpOffsets()
 {
     std::vector<unsigned> offsets;
-    const char* list = getenv("L360_DUMPS") ? getenv("L360_DUMPS") : "150,600";
+    const char* list = getenv("L360_DUMPS") ? getenv("L360_DUMPS") : "0";
     for (const char* p = list; *p;) {
         char* end = 0;
         const unsigned long n = strtoul(p, &end, 10);
@@ -447,6 +471,12 @@ void* renderThread(void*)
             runNs = presentNs = waitNs = longestNs = 0;
             // CubeEvil4's Vulkan line: waits for the GPU, programs compiled and from the SPIR-V store, pipelines
             re4_log("leon360: %s", gx.TimingLine().c_str());
+            // the glows' and flares' depth tests (GXPeekZ) so far: answered from a depth map, "far" without one,
+            // "hidden" from an old one; the pictures that asked (boot test 7's white screen by the window light)
+            unsigned answered = 0, far = 0, marked = 0;
+            re4_gx_peek_stats(&answered, &far, &marked);
+            re4_log("leon360: depth peeks so far: %u answered from a map, %u far, %u hidden; %u pictures asked", answered,
+                    far, re4_gx_peek_hidden(), marked);
         }
     }
     return 0;
@@ -454,12 +484,19 @@ void* renderThread(void*)
 
 }  // namespace
 
+// The player asked for the picture to be kept (console/xsdk/main.cpp: both sticks pressed in): dumpFrameHook marks the
+// game's next frame, and the render thread saves its chunk as a GX dump and its shots, as for L360_DUMPS.
+extern "C" void l360_capture_request(void)
+{
+    gCaptureAsked.store(1);
+}
+
 // Starts the render thread (console/xsdk/main.cpp, before the game starts). 1 = started.
 extern "C" int l360_render_start(void)
 {
-    // the GX dumps, when the shots folder is there
+    // the GX dumps (L360_DUMPS and the player's captures), when the shots folder is there
     gDumpFrames = dumpOffsets();
-    if (!gDumpFrames.empty() && folderThere(kShotFolder)) {
+    if (folderThere(kShotFolder)) {
         re4_add_frame_hook(dumpFrameHook);
     }
     pthread_attr_t attr;

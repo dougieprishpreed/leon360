@@ -132,7 +132,8 @@ its time drawing, presenting and waiting for the game, the shaders compiled, and
 | boot test 4 (2026-12-17) | boots, sound, controller, 29.5 pictures a second at the title; the picture's centre black, a frame of bars around it; the yes/no dialogs drew |
 | boot test 5 (2026-12-17) | the same bars and black picture; the console's shot showed the display copy itself black but for the debug meters; GPU 61 ms a picture at 2x on the title (14.6 at 1x in boot test 4), 23 pictures a second; a pause at the start |
 | boot test 6 (2026-12-17) | into gameplay; the pictures right; slow: in the first area 5.5 pictures a second, the GPU 135 ms a picture (the game thread 52 ms); the logo movies and the title slow too; the mist close to the player looked heavy |
-| boot test 7 (2026-12-17) | staged: the cheap TEV and EFB copy shaders, uploads drawn on the GPU, every shader compiled ahead (in the xex and the SPIR-V store), the log off the game's threads, the plain vulkan4xenon |
+| boot test 7 (2026-12-17) | logos and title right and at speed; gameplay "basically full speed" once past the opening part (25 game frames, 15 to 25 pictures a second in the first area); early hitches and a minute in a slow state (about 3 pictures a second, a reset loop of the decoder) until the inventory broke it; the new-game movie loud noise and blocks; the screen sometimes white by the window light |
+| boot test 8 (2026-12-18) | staged: no decoder reset loop (`kStallMs` 60 s), shots and dumps off, cached staging for CPU-tiled levels, no added mipmaps, the GX decoder on its own thread, the movie's sound and picture fixed (CubeEvil4 0051's little-endian parts), a capture combo (both sticks) and depth peek counts for the white screen |
 
 Both causes were in leon360's own code:
 - **The black picture**: the float TEV's vertex shaders read a vertex's matrix indices (`R8G8B8A8_USCALED`) backwards

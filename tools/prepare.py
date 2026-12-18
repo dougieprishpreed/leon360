@@ -203,6 +203,62 @@ def rewrite_folded_checks(tree: Path) -> int:
     return done
 
 
+# --- CubeEvil4's little-endian CRI changes ------------------------------------------------------------------------
+# CubeEvil4's patch 0051 (cri-byte-order) reads the movies' headers and bitstreams through re4_be16 / re4_be32, which
+# holds on any host, but two of its changes assume a little-endian one. Boot test 7's new-game movie had loud noise
+# for its sound and a wrong picture. The later patches 0053 and 0070 build on 0051's text, so it stays and these two
+# parts become little-endian only:
+#  - ax_rna.c swaps the bytes of each decoded PCM16 sample before the DMA to ARAM, "into the GameCube's byte order";
+#    on the Xenon the samples are in it already, and the swap made them noise;
+#  - mpv_vlc.c's six run/level tables hold two Sint16 per word, their halves swapped for a little-endian host's
+#    halfword reads; on the Xenon the GameCube's order is the right one (the halves swapped back from 0051's).
+CRI_PCM_MARK = "/* port: the AX voices (runtime/dsp.cpp) read PCM16 in the GameCube's byte order;"
+CRI_TABLE_MARK = "/* port: two Sint16 entries per word that mpvabdec.c reads as halfwords; the GameCube"
+LITTLE_ONLY = "#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ /* leon360: CubeEvil4's little-endian change */\n"
+
+
+def rewrite_cri_little_endian(tree: Path) -> int:
+    done = 0
+    path = tree / "src/lib/ax_rna.c"
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if LITTLE_ONLY not in text:
+        at = text.find(CRI_PCM_MARK)
+        if at < 0:
+            sys.exit("cri: ax_rna.c: the PCM16 swap of CubeEvil4's 0051 not found")
+        start = text.rfind("\n", 0, at) + 1
+        brace = text.find("{", text.find("*/", at))
+        depth, i = 0, brace
+        while True:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            if depth == 0:
+                break
+            i += 1
+        end = text.find("\n", i) + 1
+        text = text[:start] + LITTLE_ONLY + text[start:end] + "#endif\n" + text[end:]
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    done += 1
+    path = tree / "src/lib/mpv_vlc.c"
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if LITTLE_ONLY not in text:
+        at = text.find(CRI_TABLE_MARK)
+        if at < 0:
+            sys.exit("cri: mpv_vlc.c: the run/level tables of CubeEvil4's 0051 not found")
+        start = text.find("const Uint32 mpvvlt_run_level_0c[", at)
+        last = text.find("const Uint32 mpvvlt_run_level_4[", start)
+        if start < 0 or last < 0:
+            sys.exit("cri: mpv_vlc.c: the six run/level tables not found")
+        end = text.find("};\n", last) + 3
+        tables = text[start:end]
+        swapped = re.sub(r"0x([0-9A-Fa-f]{4})([0-9A-Fa-f]{4})\b", lambda m: f"0x{m.group(2)}{m.group(1)}", tables)
+        if swapped.count("0x") != 44:
+            sys.exit(f"cri: mpv_vlc.c: {swapped.count('0x')} table words, 44 expected")
+        text = (text[:start] + LITTLE_ONLY + tables + "#else /* the GameCube's halfword order */\n" + swapped +
+                "#endif\n" + text[end:])
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    done += 1
+    return done
+
+
 def copy_port(ce4: Path, out: Path) -> int:
     port = out / "port"
     if port.exists():
@@ -266,6 +322,7 @@ def main() -> int:
     gc, phys = rewrite_mem1(tree)
     log(f"MEM1: {gc} fixed addresses, {phys} low-memory physical addresses")
     log(f"MEM1: {rewrite_folded_checks(tree)} folded pointer checks")
+    log(f"CRI: {rewrite_cri_little_endian(tree)} little-endian changes of CubeEvil4's 0051 kept to little-endian hosts")
     log(f"port code copied, {copy_port(args.ce4, out)} leon360 patches applied")
     return 0
 

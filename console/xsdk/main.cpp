@@ -46,6 +46,7 @@ extern "C" void re4_vi_vsync(long long ns);
 extern "C" void re4_add_frame_hook(void (*hook)(unsigned));
 extern "C" int l360_log_write(int fd, const char* text, int length);
 extern "C" int l360_render_start(void);
+extern "C" void l360_capture_request(void);  // l360_render.cpp: the next picture kept for checking
 extern "C" unsigned re4_core_room(void);  // core_bridge.cpp, patches/port/0005
 extern "C" void re4_state_trace_reconfigure(void);  // state_trace.cpp: its switches read again
 
@@ -293,6 +294,8 @@ void* vsyncThread(void*)
 void* soundThread(void*)
 {
     xsdk_thread_move(5);
+    // above the GX decoder's thread, which shares this hardware thread (l360_gx_decoder_started)
+    xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 6, 0);
     NTSTATUS status = xsdk_audio_open(0);
     if (status < 0) {
         re4_log("leon360: no sound: xsdk_audio_open 0x%08X", (unsigned) status);
@@ -334,10 +337,12 @@ void* soundThread(void*)
 void* controllerThread(void*)
 {
     xsdk_thread_move(5);
+    xsdk_thread_set_priority(XSDK_CURRENT_THREAD, 4, 0);
     int user = -1;
     bool motor = false;
     unsigned lastFrames = 0;
     long long framesMoved = 0;
+    bool captureHeld = false;
     for (;;) {
         INPUT_STATE state;
         memset(&state, 0, sizeof state);
@@ -369,6 +374,13 @@ void* controllerThread(void*)
             x.rx = g.thumb_rx;
             x.ry = g.thumb_ry;
             l360_map_gamepad(x, &pad);
+            // both sticks pressed in (buttons the GameCube's controller has no place for): the picture kept for
+            // checking, as a GX dump and two shots in game:\shots (l360_render.cpp, l360_capture_request)
+            const bool capture = (g.buttons & (L360_PAD_LS | L360_PAD_RS)) == (L360_PAD_LS | L360_PAD_RS);
+            if (capture && !captureHeld) {
+                l360_capture_request();
+            }
+            captureHeld = capture;
         }
         re4_core_pad(&pad);
         // the motor: on while the game has it on and its frames go on (a paused game stops it)
@@ -419,6 +431,17 @@ extern "C" void l360_gx_worker_started(int slot)
     const uint32_t hw = kHardwareThread[(unsigned) slot % 3];
     xsdk_thread_move(hw);
     re4_log("leon360: vertex thread %d on hardware thread %u", slot + 1, (unsigned) hw);
+}
+
+// The GX decoder's own thread (patches/port/0009, RE4_GX_DECODER_THREAD=1): the game queues its commands and this
+// thread decodes them while the game runs its logic. Its place: L360_GX_DECODER_HW (0..5), by default 5, the third
+// core's second thread beside the render thread (4); the sound and the controller there run above it.
+extern "C" void l360_gx_decoder_started(void)
+{
+    const char* v = getenv("L360_GX_DECODER_HW");
+    const uint32_t hw = v && *v >= '0' && *v <= '5' ? (uint32_t) (*v - '0') : 5u;
+    xsdk_thread_move(hw);
+    re4_log("leon360: the GX decoder's thread on hardware thread %u", (unsigned) hw);
 }
 
 // log.cpp's file writes (patches/port/0003): held until the log thread writes them (above). The few lines before
@@ -474,6 +497,13 @@ int main()
     // depth of field stays): xost refuses its focus shader, so on the console it only cost the joints' scan every
     // frame and the failed set-up (four shaders compiled) at the first free frame (boot test 6)
     setenv("RE4_DOF_AUTOFOCUS", "0", 0);
+    // CubeEvil4's mipmaps for the game's textures without (gx_core.cpp Upload, an app enhancement; the GameCube drew
+    // them without) off: each cost ~1.1 ms of the render thread to make and its levels a CPU tiling at submit, and
+    // boot test 7 made 4500 of them. RE4_GX_MAKE_MIPS=1 in leon360.env: on again
+    setenv("RE4_GX_MAKE_MIPS", "0", 0);
+    // the GX commands decoded on a thread of their own while the game runs its logic (patches/port/0009; boot test 7:
+    // decoding in Render held the game at 25 frames a second); RE4_GX_DECODER_THREAD=0: on the game's thread again
+    setenv("RE4_GX_DECODER_THREAD", "1", 0);
     // the core's switches read when its library loads (state_trace.cpp configure(): RE4_DEBUG_HUD among them) read
     // again, as CubeEvil4's re4_core_start does after the app sets them: boot test 5 still showed the debug meters
     re4_state_trace_reconfigure();

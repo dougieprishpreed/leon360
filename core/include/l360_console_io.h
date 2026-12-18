@@ -22,6 +22,8 @@ enum {
     L360_PAD_RIGHT = 0x0008,
     L360_PAD_START = 0x0010,
     L360_PAD_BACK = 0x0020,
+    L360_PAD_LS = 0x0040,  // the left stick pressed in
+    L360_PAD_RS = 0x0080,  // the right stick pressed in
     L360_PAD_LB = 0x0100,
     L360_PAD_RB = 0x0200,
     L360_PAD_A = 0x1000,

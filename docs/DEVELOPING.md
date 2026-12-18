@@ -20,7 +20,10 @@ repository: the build takes it from your CubeEvil4 checkout and changes it with 
    libraries (glslang through `console/xsdk/glslang/CMakeLists.txt`, for the console: shaders are compiled there).
 2. `tools/prepare.py --ce4 <CubeEvil4> --out /opt/leon360-xsdk/work/prep` prepares the sources:
    - CubeEvil4's `port/tools/whole_prepare.py` writes the game tree with CubeEvil4's patches, except the ones that
-     only hold on little-endian hosts (`SKIP_CE4`);
+     only hold on little-endian hosts (`SKIP_CE4`). Its patch 0051 stays, as later patches build on it, but two of
+     its changes are put under `#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__` (`rewrite_cri_little_endian`): the
+     PCM16 byte swap in `ax_rna.c` and the swapped halves of the MPEG run/level tables in `mpv_vlc.c`. On the
+     big-endian console they made boot test 7's new-game movie loud noise and blocks;
    - leon360's rules move the game's fixed GameCube addresses into the Xbox 360's address space (`RE4_GC`,
      `RE4_PHYS`), widen the game's folded pointer checks (`(u32) p - 0x80000000 <= 0x02FFFFFF`) to the moved range
      and add a few explicit returns;
@@ -53,7 +56,15 @@ A new game to the first area, walking and turning the camera:
 Checks of the GX decoder (with `RE4_GX_DRAIN=1`, so the host takes each chunk as the renderer would):
 `L360_GX_CHECK=1` logs every 300 pictures the vertices' sanity (positions, normals, whether a mesh's neighbouring
 vertices lie close together) and `L360_GX_VERIFY=1` compares the fast vertex converters with CubeEvil4's
-(`GX verify: ... 0 differ`). `RE4_GX_THREADS=2` converts on two vertex threads, as the console does.
+(`GX verify: ... 0 differ`). `RE4_GX_THREADS=2` converts on two vertex threads, as the console does, and
+`RE4_GX_DECODER_THREAD=1` decodes on a thread of its own (patch 0009). `L360_GX_HASHES=<file>` (with
+`L360_GX_CHECK=1`) writes a line per chunk: its size and a hash. The hashes differ between two runs of the same
+build, so compare the check lines instead (on 2026-12-18 the decoder thread gave the same draws, vertices and mesh
+coherence to within a few draws a picture).
+
+The movies: a host run that stops pressing START after the new game starts (`L360_PAD="UP@100-440/60 A@115-440/60
+START@130-440/60"`, `RE4_VI_FAST=1`, `--frames 900`) plays the opening movie. `L360_AUDIO_OUT=<file.wav>` records the
+sound, and `RE4_GX_DUMP=<folder> RE4_GX_DUMP_AT="620,700"` keeps two of its frames for `tools/gx_pictures.sh`.
 
 The `xsdk` profile is the console's `default.xex`. Besides the game it builds CubeEvil4's GX renderer (`RENDER` in
 `tools/build.py`, `core/render`) and links vulkan4xenon and glslang. `console/xsdk/main.cpp` runs the threads: the
@@ -89,12 +100,32 @@ quarter second before the first frame, every second while the game loads, every 
 logs waits for the drive. On the console CubeEvil4's `re4_log` doesn't also echo its lines to stderr (patch 0008):
 there stderr is xsdk's default.log, written a piece at a time.
 
+Patch 0009 (boot test 7's slow state and frame rate):
+
+- The decoder waited 1 s for a renderer that took no chunk, then dropped its queue and started over: every texture
+  sent again. In boot test 7 a picture with a room's worth of uploads took longer than that. The next picture, with
+  every texture again, took over a second too, and the game ran at about 3 pictures a second for a minute
+  (`kStallMs`; 60 s on the console, where the render thread never stops taking chunks).
+- Texture levels the GPU can't draw a copy into (vulkan4xenon tiles those on the CPU at submit) are staged in cached
+  memory (`Frame::cachedStaging`, memory type 1, which vulkan4xenon allows for transfer-only buffers). Reading
+  write-combined staging ran at about 40 MB/s.
+- The decoder on a thread of its own (`RE4_GX_DECODER_THREAD=1`). The game thread copies the FIFO's bytes into a
+  4 MB ring and the decoder's thread feeds them to `re4gx::feed`. The game waits for it (`re4gx::sync`) wherever it
+  waited for the GameCube's graphics chip (`OSSleepThread`: `GXDrawDone`), before it records a display list (the
+  decoder may still read the memory), and where the runtime reads the decoder's registers. A retrace delivers the
+  token and finish interrupts of what the decoder finished so far, without waiting. The thread runs on hardware
+  thread 5 beside the render thread (4). The sound and controller threads share it at a higher priority. Each GX
+  core line is followed by `GX decoder thread: busy ... ms a chunk; the game waited for it ...`. In boot test 7 the
+  decoding (`command`, `feed`, `drain`: 40 % of the game thread's instructions) held the game at 25 frames a second.
+
 Seeing the console's pictures on the PC:
 
-- `game:\shots` (the folder must exist): `L360_SHOTS` (picture numbers, default `900,2700,5400,9000`) saves the
-  display copy (`-xfb.bmp`) and the screen as presented (`-screen.bmp`); `L360_DUMPS` (game frames after the player
-  first became free, default `150,600`) marks the chunk on the game thread (`re4_gx_mark`), so the next chunk carries
-  the whole state, and saves that chunk as `gx-NNNNN.bin` (`re4_gx_frame_io.h`, big-endian) with its shots.
+- `game:\shots` (made at the start): `L360_SHOTS` (picture numbers, none by default) saves the display copy
+  (`-xfb.bmp`) and the screen as presented (`-screen.bmp`); `L360_DUMPS` (game frames after the player first became
+  free, none by default) marks the chunk on the game thread (`re4_gx_mark`), so the next chunk carries the whole state,
+  and saves that chunk as `gx-NNNNN.bin` (`re4_gx_frame_io.h`, big-endian) with its shots. Pressing both sticks in
+  does the same for the next picture (up to 20 a run), so a tester can keep a moment that looks wrong. Boot test 7 had
+  four shots and two dumps on by default: each dump sends every texture again, and they were its first hitches.
 - `tools/gx_dump_le.py` turns a big-endian dump (the console's or the host's `RE4_GX_DUMP`) into the PC's byte order;
   `tools/gx_pictures.sh` draws dumps with CubeEvil4's Vulkan renderer on lavapipe, the console's way (float TEV, 2x,
   whole EFB passes), as PPMs of the display copy and of the 16:9 or 4:3 screen. A dump right on the PC and wrong on the
@@ -170,7 +201,7 @@ standard basis that vulkan4xenon's hash uses.
 |---|---|
 | `leon360.log` | the game's log, replaced at each start (written by a thread of its own, every second while the game loads, every 30 s in play) |
 | `default.log` | xSDK's log: a fault's report, vulkan4xenon's lines |
-| `leon360.env` | optional `KEY=VALUE` lines: `L360_ASPECT`, `L360_SCALE`, `L360_SHOTS`, `L360_DUMPS`, and CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_DEBUG_HUD=0`, `RE4_ROOM_MENU=0`, `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`, `RE4_GX_VK_PART=0`, `RE4_DOF_AUTOFOCUS=0`) |
+| `leon360.env` | optional `KEY=VALUE` lines: `L360_ASPECT`, `L360_SCALE`, `L360_SHOTS`, `L360_DUMPS`, and CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_DEBUG_HUD=0`, `RE4_ROOM_MENU=0`, `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`, `RE4_GX_VK_PART=0`, `RE4_DOF_AUTOFOCUS=0`, `RE4_GX_MAKE_MIPS=0`, `RE4_GX_DECODER_THREAD=1`); `L360_GX_DECODER_HW` (0..5, default 5) places the decoder's thread |
 | `shaders\` | vulkan4xenon's compiled shaders (those not in the xex's bundle); `shaders\gx`: CubeEvil4's SPIR-V (`vk-spirv.bin`, staged from `tools/shader_bundle.py`) and each room's programs |
 | `shots\` | when there: the shots and GX dumps above |
 
