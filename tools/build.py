@@ -202,6 +202,8 @@ def main() -> int:
     ap.add_argument("-j", type=int, default=10)
     ap.add_argument("-k", type=int, default=1, help="ninja -k: failures to tolerate")
     ap.add_argument("--stage", default="all", choices=("compile", "link", "all"))
+    ap.add_argument("--shader-bundle", type=Path,
+                    help="xsdk: vulkan4xenon's bundle of the console's shaders (tools/shader_bundle.py) into the xex")
     ap.add_argument("targets", nargs="*")
     args = ap.parse_args()
     prof = Profile(args.profile)
@@ -236,6 +238,12 @@ def main() -> int:
         extra.append(("render", texpack / "etc2.cpp", Path("obj") / "render" / "etc2.o", "c++", rflags))
         for src in sorted((ROOT / "core" / "render").glob("*.cpp")):
             extra.append(("render", src, Path("obj") / "render" / f"l360_{src.stem}.o", "c++", rflags))
+        # the shaders compiled ahead (tools/shader_bundle.py): vulkan4xenon finds each SPIR-V there before it compiles
+        if args.shader_bundle:
+            bflags = ["-O1", *prof.arch, *prof.defines, *prof.system, "-std=gnu99", "-w",
+                      "-isystem", f"{V4X}/include", "-isystem", f"{V4X}/third_party/vulkan-headers/include"]
+            extra.append(("render", args.shader_bundle.resolve(), Path("obj") / "render" / "l360_shader_bundle.o", "c",
+                          bflags))
     # the program's entry: host/ (the qemu test driver) or console/xsdk/ (the Xbox 360)
     entry_dir = ROOT / "host" if args.profile == "host" else ROOT / "console" / "xsdk"
     # the commit built, for the log's first line (main.cpp L360_COMMIT); "-dirty" with uncommitted changes

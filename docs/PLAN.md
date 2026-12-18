@@ -131,7 +131,8 @@ its time drawing, presenting and waiting for the game, the shaders compiled, and
 |---|---|
 | boot test 4 (2026-12-17) | boots, sound, controller, 29.5 pictures a second at the title; the picture's centre black, a frame of bars around it; the yes/no dialogs drew |
 | boot test 5 (2026-12-17) | the same bars and black picture; the console's shot showed the display copy itself black but for the debug meters; GPU 61 ms a picture at 2x on the title (14.6 at 1x in boot test 4), 23 pictures a second; a pause at the start |
-| boot test 6 (2026-12-17) | staged: the matrix indices read in order, the debug meters off for real, the fixed shaders from the SPIR-V store, vulkan4xenon's profile build |
+| boot test 6 (2026-12-17) | into gameplay; the pictures right; slow: in the first area 5.5 pictures a second, the GPU 135 ms a picture (the game thread 52 ms); the logo movies and the title slow too; the mist close to the player looked heavy |
+| boot test 7 (2026-12-17) | staged: the cheap TEV and EFB copy shaders, uploads drawn on the GPU, every shader compiled ahead (in the xex and the SPIR-V store), the log off the game's threads, the plain vulkan4xenon |
 
 Both causes were in leon360's own code:
 - **The black picture**: the float TEV's vertex shaders read a vertex's matrix indices (`R8G8B8A8_USCALED`) backwards
@@ -142,10 +143,21 @@ Both causes were in leon360's own code:
 - **The bars**: the debug build's meters. The core reads `RE4_DEBUG_HUD` when its library loads, before `main()` sets
   it; `main()` now calls `re4_state_trace_reconfigure()` after its defaults, as CubeEvil4's `re4_core_start` does.
 
-Still open: the GPU time at 2x, which boot test 6's vulkan4xenon profile (`V4X_PROFILE=1`, `vulkan4xenon: profile`
-lines in default.log every 10 s, one line per render pass once) should explain, and whether the 3D in the first area
-draws: boot test 4 reached it but the report didn't single it out, and with the bug above forced, the PC's first-area
-frame keeps its 3D (only the HUD goes).
+Boot test 6's vulkan4xenon profile showed where the time went:
+- **The GPU, in the shaders.** Its pixel shaders averaged 371 xost instructions. The integer TEV's arithmetic in
+  floats cost many instructions a stage, and the one EFB copy shader, which branched on every mode, cost 405 with
+  15 texture fetches. Patch 0008's shaders average 71 instructions, and the copies 18 to 58. The PC replay's pictures
+  stay within half a level of the old ones (DEVELOPING.md, "The console's shaders").
+- **The movies, in texture uploads.** vulkan4xenon tiled every upload on the CPU at submit, because CubeEvil4's
+  staging rows were tightly packed at 16-byte offsets. They now sit where xsdk's linear textures do, which
+  vulkan4xenon draws on the GPU.
+- **Hitches, in compiles and log writes.** Each new shader took about 250 ms on the console. The game's log lines
+  took some 25 ms each before the first frame, and in loads the game waited for the log thread's writes. All shaders
+  now come compiled with the build, and nothing that logs waits for the drive.
+
+The mist near the player: on the PC replay the console's pictures from boot test 6 match the PC's in the near
+range, so it is the game's own fog. The GameCube fogs whatever lies past the fog's start. Fog computed per vertex
+changed the distant fog, so it stays per pixel as the hardware has it.
 
 ## The disc image
 

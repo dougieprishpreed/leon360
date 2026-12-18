@@ -8,7 +8,7 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, but the console tests so far showed most of the picture black. The cause has been found and fixed, but the fix has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
+**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, and plays from the title into the first area with the right picture, but still well below full speed. The build after that test has much lighter graphics and has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
 
 ## Picture
 
@@ -17,7 +17,7 @@ The game is drawn at twice the GameCube's resolution and shown in 16:9 at 720p: 
 - `L360_ASPECT=4:3`: the GameCube's whole 4:3 picture, with black bars at the sides.
 - `L360_SCALE=1`: the GameCube's own resolution, lighter on the console.
 
-The first time each graphics effect appears it is compiled on the console, which shows as a short stutter. The results are kept in a `shaders` folder next to `default.xex`, so it happens once, and an area you have been to before gets its effects ready before they show. Keep the `shaders` folder when you put a new `default.xex` on the drive.
+The graphics effects come ready-made with `default.xex` and its `shaders` folder. The console keeps notes there too, so an area you have been to before gets its effects ready before they show. When you update, copy the whole new folder over the old one, so the new files replace the old ones and the console's notes stay.
 
 Where the console can't keep up, the game leaves out a picture now and then rather than slowing down.
 

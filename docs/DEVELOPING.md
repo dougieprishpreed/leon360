@@ -66,7 +66,9 @@ rows, so at 2x its colour and depth take 1920 of eDRAM's 2048 tiles and no EFB p
 CubeEvil4's 16:9 (`L360_ASPECT=16:9`: rows 56..391 of 448 fill the screen, the HUD laid out for them). `main.cpp`
 sets CubeEvil4's app defaults the core alone doesn't: `RE4_DEBUG_HUD=0` (the debug build's meters, which boot test 4
 showed as a frame around the picture) and `RE4_ROOM_MENU=0` (no debug room menu), and `RE4_GX_VK_PART=0`: every EFB
-pass on the whole EFB, as dusklight-xenon's renderer draws. The core reads some switches when its library loads, before
+pass on the whole EFB, as dusklight-xenon's renderer draws, and `RE4_DOF_AUTOFOCUS=0`: CubeEvil4's gameplay autofocus
+(an app effect, not the game's own depth of field), whose shader xost refuses, so on the console it only cost a
+scan of the joints every frame. The core reads some switches when its library loads, before
 `main()` runs: `main()` calls `re4_state_trace_reconfigure()` after setting them (boot test 5 kept the meters without
 it).
 
@@ -76,7 +78,16 @@ dumps (boot test 5's black screens came from such a branch: the vertex matrix in
 
 vulkan4xenon's profile build (`make V4X_PROFILE=1` in a copy of its checkout, then `V4X=<copy> tools/build.py
 --profile xsdk`) logs every 10 s in default.log what its submit spent and, once, each render pass of a picture with
-its GPU time (vulkan4xenon docs/ROADMAP.md, milestone 29). Boot test 6 is such a build.
+its GPU time (vulkan4xenon docs/ROADMAP.md, milestone 29). Boot test 6 was such a build. Its log costs time of its
+own: xsdk writes each line of default.log to the drive at once, on the thread that logs (some 6 ms a line on the
+console's USB drive), and the profile writes some 110 lines every 10 s from the presenting thread. Test builds for
+speed use the plain vulkan4xenon.
+
+Writes to the USB drive wait on the thread that makes them, and the disc image's reads share the drive. The game's
+log goes through `console/xsdk/main.cpp`: its lines collect in memory and a thread of their own writes them (every
+quarter second before the first frame, every second while the game loads, every 30 s in play), so no thread that
+logs waits for the drive. On the console CubeEvil4's `re4_log` doesn't also echo its lines to stderr (patch 0008):
+there stderr is xsdk's default.log, written a piece at a time.
 
 Seeing the console's pictures on the PC:
 
@@ -117,19 +128,50 @@ block's integers and shifts (as the powers of two they divide by), the draw's ma
 matrix indices as bytes (`R8G8B8A8_USCALED`). The fixed programs every picture needs (the EFB copy, the palette, the
 depth peek) have float versions in `gx_fixed_shaders.h`.
 
+Patch 0008 makes those shaders cheap for the Xenos (boot test 6: the GPU took 135 ms a picture in the first area).
+The TEV works on colours normalised to 0..1, as the hardware's 8-bit units do, and keeps whole-number arithmetic for
+the indirect texture stages alone. Terms that come to nothing are left out, each texture is sampled once, and a
+register is read from the pixel block only when a stage reads its first value. Fog stays per pixel: the GameCube floors
+the depth before its division, and per vertex fog came out several levels denser in the distance. Each EFB copy gets
+a program of its own (`kCopyBodyX`, `#define`s of its mode, its filter, its half size) in place of one shader that
+branched on all of them. Over all 18 PC replay pictures the old and new shaders differ by 0.55 levels at most on
+average, and fewer than 0.03 % of pixels by more than 8. Uploads of textures above 16x16 lay their rows out as
+xsdk's linear textures (4 KB aligned, a pitch of 64 texels), so vulkan4xenon draws the copy on the GPU, where it had
+tiled it on the CPU at submit.
+
+xost refuses a shader with "maximum recursion depth exceeded" when an expression nests too deeply. Writes to part of
+a vector (`crd.xy += ...`, `v.x = ...`) and floors of floors feeding a texture read both nest, so the generator
+builds each vector whole and folds such floors. A conditional (`?:`) becomes `mix(a, b, bool)`, as any branch stops
+xost's optimiser.
+
 `tools/shader_check.py` compiles every shader CubeEvil4's key list (`gx-programs.keys`, a whole run of the game)
 makes, as the console would: glslang, then xost from xSDK's `xenos-toolchain`. Run it after changing the generator:
 
     python3 tools/shader_check.py --prep /opt/leon360-xsdk/work/prep
 
+The console compiled each new shader as a picture first needed it: glslang took about 150 ms and xost about 100 ms
+(boot test 6). `tools/shader_bundle.py` compiles them all on the PC instead, from the same key list and the copy
+programs (`tools/shader_pack.cpp` makes the GLSL with the prepared tree's generator and compiles it with CubeEvil4's
+own `CompileGlsl`, on the glslang version the console links):
+
+    python3 tools/shader_bundle.py                      # /opt/leon360-xsdk/work/shader-pack
+    python3 tools/build.py --profile xsdk --stage all --shader-bundle /opt/leon360-xsdk/work/shader-pack/l360_shader_bundle.c
+
+It writes `vk-spirv.bin`, CubeEvil4's SPIR-V store as the big-endian console reads it, which the stage puts in
+`game:\shaders\gx`, and `l360_shader_bundle.c`, vulkan4xenon's bundle of xost's output for each SPIR-V, which
+`--shader-bundle` links into the xex (vulkan4xenon looks there first, by the SPIR-V's hash and size). Both come from
+the generator, so rebuild them after any change to it or to glslang; a shader they lack still compiles on the
+console. The store's keys are CubeEvil4's FNV-1a of the GLSL, which starts from 1469598103934665603, not the
+standard basis that vulkan4xenon's hash uses.
+
 ## On the console
 
 | File | What |
 |---|---|
-| `leon360.log` | the game's log, replaced at each start (written when the game waits, so the drive stays free) |
-| `default.log` | xSDK's log: a fault's report |
-| `leon360.env` | optional `KEY=VALUE` lines: `L360_ASPECT`, `L360_SCALE`, `L360_SHOTS`, `L360_DUMPS`, and CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_DEBUG_HUD=0`, `RE4_ROOM_MENU=0`, `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`, `RE4_GX_VK_PART=0`) |
-| `shaders\` | vulkan4xenon's compiled shaders; `shaders\gx`: CubeEvil4's SPIR-V and each room's programs |
+| `leon360.log` | the game's log, replaced at each start (written by a thread of its own, every second while the game loads, every 30 s in play) |
+| `default.log` | xSDK's log: a fault's report, vulkan4xenon's lines |
+| `leon360.env` | optional `KEY=VALUE` lines: `L360_ASPECT`, `L360_SCALE`, `L360_SHOTS`, `L360_DUMPS`, and CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_DEBUG_HUD=0`, `RE4_ROOM_MENU=0`, `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`, `RE4_GX_VK_PART=0`, `RE4_DOF_AUTOFOCUS=0`) |
+| `shaders\` | vulkan4xenon's compiled shaders (those not in the xex's bundle); `shaders\gx`: CubeEvil4's SPIR-V (`vk-spirv.bin`, staged from `tools/shader_bundle.py`) and each room's programs |
 | `shots\` | when there: the shots and GX dumps above |
 
 ## Layout

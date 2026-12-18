@@ -71,11 +71,16 @@ void sleepNs(long long ns)
 
 // ------------------------------------------------------------------------------------------------ the log
 // CubeEvil4's log.cpp formats each line and hands it here (patches/port/0003) instead of writing it to the file.
+// The lines collect in one buffer while the log thread writes the other: no thread that logs ever waits for the USB
+// drive (boot test 6: a line written at once took some 25 ms, so the start's lines alone took seconds, and a load
+// that logged waited for each write of the log thread, which held the lock through the write and its fsync).
 const size_t kLogRing = 1u << 20;
-char gRing[kLogRing];
+char gRingA[kLogRing], gRingB[kLogRing];
+char* gRing = gRingA;  // the lines being collected (the other buffer: the log thread's, being written)
 size_t gRingUsed;
 int gRingFd = -1;
 pthread_mutex_t gRingLock = PTHREAD_MUTEX_INITIALIZER;
+volatile bool gLogThreadUp;
 volatile unsigned gFrame;
 volatile long long gFrameNs;
 volatile bool gGameStarted;
@@ -95,7 +100,7 @@ void writeAll(int fd, const char* p, size_t n)
     }
 }
 
-// the lines held so far, to the drive (the lock held)
+// the lines held so far, to the drive (gRingLock held: only when the log's file changes, which is at its start)
 void flushLocked()
 {
     if (gRingFd >= 0 && gRingUsed > 0) {
@@ -105,20 +110,43 @@ void flushLocked()
     gRingUsed = 0;
 }
 
+// the log thread's write: the lines held so far, to the drive, the buffers swapped under gRingLock and the write
+// without it (only this thread writes a swapped buffer, so the next swap finds the other one written)
+void flushSwapped()
+{
+    pthread_mutex_lock(&gRingLock);
+    char* const lines = gRing;
+    const size_t used = gRingUsed;
+    const int fd = gRingFd;
+    gRing = lines == gRingA ? gRingB : gRingA;
+    gRingUsed = 0;
+    pthread_mutex_unlock(&gRingLock);
+    if (fd >= 0 && used > 0) {
+        writeAll(fd, lines, used);
+        fsync(fd);
+    }
+}
+
 void* logThread(void*)
 {
     xsdk_thread_move(1);
     long long last = monoNs();
+    gLogThreadUp = true;
     for (;;) {
         sleepNs(50 * 1000000LL);
         const long long now = monoNs();
         pthread_mutex_lock(&gRingLock);
-        const bool waiting = now - gFrameNs > 150 * 1000000LL;  // no frame for 150 ms: the game waits or loads
-        if (gRingUsed > 0 && (waiting || gRingUsed >= (512u << 10) || now - last > 30 * 1000000000LL)) {
-            flushLocked();
+        const size_t used = gRingUsed;
+        pthread_mutex_unlock(&gRingLock);
+        // before the game's first frame every quarter second, while it waits or loads (no frame for 150 ms) every
+        // second, during play every 30 s or at half a buffer: a start or load that stops still leaves its lines, and
+        // a load's reads of the disc image (on the same drive) aren't cut into by a write every 50 ms
+        const bool waiting = now - gFrameNs > 150 * 1000000LL;
+        const long long every = gFrame == 0 ? 250 * 1000000LL : waiting ? 1000 * 1000000LL : 30 * 1000000000LL;
+        if (used > 0 && (used >= (512u << 10) || now - last >= every)) {
+            flushSwapped();
             last = now;
         }
-        pthread_mutex_unlock(&gRingLock);
     }
     return 0;
 }
@@ -393,8 +421,8 @@ extern "C" void l360_gx_worker_started(int slot)
     re4_log("leon360: vertex thread %d on hardware thread %u", slot + 1, (unsigned) hw);
 }
 
-// log.cpp's file writes (patches/port/0003): held until the log thread writes them. Before the game's first frame
-// they are written at once (a start that stops early still leaves its lines).
+// log.cpp's file writes (patches/port/0003): held until the log thread writes them (above). The few lines before
+// the log thread runs are written at once.
 extern "C" int l360_log_write(int fd, const char* text, int length)
 {
     if (length <= 0) {
@@ -405,7 +433,7 @@ extern "C" int l360_log_write(int fd, const char* text, int length)
         flushLocked();
         gRingFd = fd;
     }
-    if (gFrame == 0) {
+    if (!gLogThreadUp) {
         writeAll(fd, text, (size_t) length);
     } else if (gRingUsed + (size_t) length <= kLogRing) {
         memcpy(gRing + gRingUsed, text, (size_t) length);
@@ -442,6 +470,10 @@ int main()
     // render areas path: a part is loaded, drawn and resolved alone), so this rules that path out. A part pass on a
     // framebuffer past eDRAM would be refused outright (vulkan4xenon docs/SUPPORT.md, "Render areas")
     setenv("RE4_GX_VK_PART", "0", 0);
+    // CubeEvil4's gameplay autofocus off (runtime/dof.cpp: an app effect, "not a GameCube effect"; the game's own
+    // depth of field stays): xost refuses its focus shader, so on the console it only cost the joints' scan every
+    // frame and the failed set-up (four shaders compiled) at the first free frame (boot test 6)
+    setenv("RE4_DOF_AUTOFOCUS", "0", 0);
     // the core's switches read when its library loads (state_trace.cpp configure(): RE4_DEBUG_HUD among them) read
     // again, as CubeEvil4's re4_core_start does after the app sets them: boot test 5 still showed the debug meters
     re4_state_trace_reconfigure();

@@ -1,0 +1,888 @@
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h b/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h
+--- a/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h	2026-12-17 22:54:05.087600449 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_fixed_shaders.h	2026-12-17 22:54:05.095864649 -0500
+@@ -138,6 +138,94 @@
+     "  else if (mode < 15.5) o = vec4(zm, zm, zm, zh);\n"
+     "  else o = vec4(zh, zm, zl, 1.0);\n"
+     "}\n";
++// (leon360) kCopyFs made for one copy (GxVk's CopyProgram puts the #defines after #version: MODE, the copy's format;
++// HALF, the 2x2 box; NEAREST, a depth copy, its texels point-sampled; FILTER, the TV filter's three lines; BRIGHT, the
++// brightness curve of a negative gain), with only that copy's work: the one program for all of them worked out every
++// mode and filter (405 instructions and 15 fetches a pixel; boot test 6: 25 ms a frame on the XFB copy alone). A half
++// copy's box is one bilinear fetch where its four texels meet.
++constexpr char kCopyBodyX[] =
++    "precision highp float;\n"
++    "uniform sampler2D src;\nuniform vec4 rect;\nuniform vec2 size;\n"
++    "uniform float gain;\nuniform vec2 limitY;\nuniform vec3 taps;\nuniform float lineStep;\n"
++    "in vec2 vUv;\nout vec4 o;\n"
++    "vec4 fetch(vec2 p) { return texture(src, p / size); }\n"
++    "#if HALF && NEAREST\n"
++    "vec4 boxed(vec2 p) {\n"
++    "  return 0.25 * (fetch(p + vec2(-0.5, -0.5)) + fetch(p + vec2(0.5, -0.5)) + fetch(p + vec2(-0.5, 0.5)) + "
++    "fetch(p + vec2(0.5, 0.5)));\n"
++    "}\n"
++    "#else\n"
++    "vec4 boxed(vec2 p) { return fetch(p); }\n"
++    "#endif\n"
++    "#if BRIGHT\n"
++    "vec3 bright(vec3 c, float g) {\n"
++    "  vec3 p = 1.0 - pow(max(1.0 - c, vec3(0.0)), vec3(g));\n"
++    "  return mix(p, 0.5 * p + 0.5 * min(c * g, vec3(1.0)), bvec3(g > 1.0));\n"
++    "}\n"
++    "#endif\n"
++    "void main() {\n"
++    "  vec2 p = rect.xy + vUv * rect.zw;\n"
++    "  p.y = clamp(p.y, limitY.x + 1.0, limitY.y - 1.0);\n"
++    "  vec4 c = boxed(p);\n"
++    "#if FILTER\n"
++    "  float ya = max(p.y - lineStep, limitY.x + 1.0), yb = min(p.y + lineStep, limitY.y - 1.0);\n"
++    "  vec3 t = taps.x * boxed(vec2(p.x, ya)).rgb + taps.y * c.rgb + taps.z * boxed(vec2(p.x, yb)).rgb;\n"
++    "#if BRIGHT\n"
++    "  c.rgb = bright(t / -gain, -gain);\n"
++    "#else\n"
++    "  c.rgb = min(t, vec3(1.0));\n"
++    "#endif\n"
++    "#elif MODE < 12\n"
++    "#if BRIGHT\n"
++    "  c.rgb = bright(c.rgb, -gain);\n"
++    "#else\n"
++    "  c.rgb = min(c.rgb * gain, vec3(1.0));\n"
++    "#endif\n"
++    "#endif\n"
++    "#if MODE == 3 || MODE == 4\n"
++    "  float y = clamp(0.257 * c.r + 0.504 * c.g + 0.098 * c.b + 16.0 / 255.0, 0.0, 1.0);\n"
++    "#endif\n"
++    "#if MODE >= 12\n"
++    "  float z = floor(clamp(c.r, 0.0, 1.0) * 16777215.0);\n"
++    "  float zh = floor(z / 65536.0) / 255.0, zm = mod(floor(z / 256.0), 256.0) / 255.0, zl = mod(z, 256.0) / 255.0;\n"
++    "#endif\n"
++    "#if MODE == 0\n"
++    "  o = c;\n"
++    "#elif MODE == 1\n"
++    "  o = vec4(floor(c.rgb * vec3(31.0, 63.0, 31.0) + 0.5) / vec3(31.0, 63.0, 31.0), 1.0);\n"
++    "#elif MODE == 2\n"
++    "  o = mix(floor(c * vec4(15.0, 15.0, 15.0, 7.0) + 0.5) / vec4(15.0, 15.0, 15.0, 7.0), "
++    "vec4(floor(c.rgb * 31.0 + 0.5) / 31.0, 1.0), bvec4(c.a >= 0.999));\n"
++    "#elif MODE == 3\n"
++    "  o = vec4(y);\n"
++    "#elif MODE == 4\n"
++    "  o = vec4(y, y, y, c.a);\n"
++    "#elif MODE == 5\n"
++    "  o = vec4(c.r);\n"
++    "#elif MODE == 6\n"
++    "  o = vec4(c.g);\n"
++    "#elif MODE == 7\n"
++    "  o = vec4(c.b);\n"
++    "#elif MODE == 8\n"
++    "  o = vec4(c.a);\n"
++    "#elif MODE == 9\n"
++    "  o = vec4(c.g, c.g, c.g, c.r);\n"
++    "#elif MODE == 10\n"
++    "  o = vec4(c.b, c.b, c.b, c.g);\n"
++    "#elif MODE == 11\n"
++    "  o = vec4(c.r, c.r, c.r, c.a);\n"
++    "#elif MODE == 12\n"
++    "  o = vec4(zh);\n"
++    "#elif MODE == 13\n"
++    "  o = vec4(zm);\n"
++    "#elif MODE == 14\n"
++    "  o = vec4(zl);\n"
++    "#elif MODE == 15\n"
++    "  o = vec4(zm, zm, zm, zh);\n"
++    "#else\n"
++    "  o = vec4(zh, zm, zl, 1.0);\n"
++    "#endif\n"
++    "}\n";
+ #endif
+ // a copy read through a palette: the copy's value (one channel: .r; two
+ // channels: .a high byte, .r low byte) indexes the palette texture
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp b/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp	2026-12-17 22:54:05.075940948 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp	2026-12-17 22:54:05.083902849 -0500
+@@ -9,6 +9,8 @@
+ #include <cstdarg>
+ #include <cstdio>
+ #include <cstdlib>
++#include <utility>
++#include <vector>
+ 
+ namespace re4gx {
+ namespace {
+@@ -814,85 +816,67 @@
+   return "mod(" + s + ", 64.0)";
+ }
+ 
+-const char *kColorInX[16] = {"prev.rgb",    "prev.aaa",    "c0.rgb",       "c0.aaa",      "c1.rgb",     "c1.aaa",
+-                             "c2.rgb",      "c2.aaa",      "textemp.rgb",  "textemp.aaa", "rastemp.rgb", "rastemp.aaa",
+-                             "vec3(255.0)", "vec3(128.0)", "konsttemp.rgb", "vec3(0.0)"};
+-const char *kAlphaInX[8] = {"prev.a", "c0.a", "c1.a", "c2.a", "textemp.a", "rastemp.a", "konsttemp.a", "0.0"};
+-const char *kKonstConstX[8] = {"255.0", "223.0", "191.0", "159.0", "128.0", "96.0", "64.0", "32.0"};
++// The pixel block as the Xbox 360's shaders read it (gx_vk.cpp XenosPixelBlock: every field a float), declared by the
++// fragment shaders and by the vertex shaders of the draws with fog, whose fog distance the vertices work out
++const char kPixelBlockX[] = "layout(std140) uniform PX {\n"
++                            "  vec4 colors[4];\n"
++                            "  vec4 konst[4];\n"
++                            "  vec4 alphaRef;\n"
++                            "  vec4 fogParam[2];\n"
++                            "  vec4 coordSize[8];\n"
++                            "  vec4 mapSize[8];\n"
++                            "  vec4 indScale[4];\n"
++                            "  vec4 indMtx[6];\n"
++                            "};\n";
++
++// (boot test 7) The TEV in floats from 0 to 1, as dusklight-xenon's renderer has it on the same console (aurora-xenon,
++// lib/vulkan4xenon/glsl.cpp): d + mix(a, b, c), biased, scaled, clamped, each stage's results in locals of their own.
++// Boot test 6 ran the hardware's 8-bit steps (every lerp rounded, every input wrapped, the texels and the colours
++// rounded to bytes): 371 Xenos instructions a pixel shader on average, and the 3D passes took 50 to 60 ms a picture
++// at twice the resolution. These leave out the rounding between the stages, at most a step or two of 255 in what
++// they put out; a register a stage left unclamped still wraps to 8 bits where a later stage reads it as a, b or c.
++
++// GX's konst colour constants (1, 7/8, ... 1/8 as bytes: 255, 223, 191, 159, 128, 96, 64, 32) in 0..1
++const char *kKonstN[8] = {"1.0",       "0.8745098", "0.7490196", "0.6235294",
++                          "0.5019608", "0.3764706", "0.2509804", "0.1254902"};
+ 
+-std::string KonstColorX(unsigned sel) {
++std::string KonstColorN(unsigned sel) {
+   if (sel < 8)
+-    return std::string("vec3(") + kKonstConstX[sel] + ")";
++    return std::string("vec3(") + kKonstN[sel] + ")";
+   if (sel >= 0x0C && sel <= 0x0F)
+-    return "konst[" + std::to_string(sel - 0x0C) + "].rgb";
++    return "(konst[" + std::to_string(sel - 0x0C) + "].rgb * 0.0039215686)";
+   if (sel >= 0x10)
+-    return "konst[" + std::to_string(sel & 3) + "]." + std::string(3, kChannel[(sel - 0x10) >> 2]);
++    return "vec3(konst[" + std::to_string(sel & 3) + "]." + kChannel[(sel - 0x10) >> 2] + " * 0.0039215686)";
+   return "vec3(0.0)";
+ }
+ 
+-std::string KonstAlphaX(unsigned sel) {
++std::string KonstAlphaN(unsigned sel) {
+   if (sel < 8)
+-    return kKonstConstX[sel];
++    return kKonstN[sel];
+   if (sel >= 0x10)
+-    return "konst[" + std::to_string(sel & 3) + "]." + std::string(1, kChannel[(sel - 0x10) >> 2]);
++    return "(konst[" + std::to_string(sel & 3) + "]." + kChannel[(sel - 0x10) >> 2] + " * 0.0039215686)";
+   return "0.0";
+ }
+ 
+-// a TEV input: the registers (inputs 0-7 of colour, 0-3 of alpha) wrap to 8 bits as GxFragmentShader's "& 255"; the
+-// others lie in 0..255 already
+-std::string WrapIn(const char *in, bool reg) { return reg ? std::string("w8(") + in + ")" : std::string(in); }
+-
+-// Regular() of kTevMathShift in floats: (d + bias) op lerp(a, b, c), scaled, with the hardware's rounding
+-std::string RegularX(const char *comp, unsigned bias, unsigned op, unsigned scale) {
+-  static const char *biasStr[4] = {"", " + 128.0", " - 128.0", ""};
+-  static const char *times[4] = {"", " * 2.0", " * 4.0", ""};
+-  const std::string c = comp;
+-  const std::string d = "((tevin_d." + c + biasStr[bias] + ")" + times[scale] + ")";
+-  const std::string a = "tevin_a." + c, diff = "(tevin_b." + c + " - tevin_a." + c + ")",
+-                    factor = "(tevin_c." + c + " + floor(tevin_c." + c + " * 0.0078125))";
+-  const char *round = scale != 3 ? (op ? " + 127.0" : " + 128.0") : "";
+-  const std::string lerp = "((" + a + " * 256.0 + " + diff + " * " + factor + ")" + times[scale] + ")";
+-  const std::string rounded = "floor((" + lerp + round + ") * 0.00390625)";
+-  const std::string v = "(" + d + (op ? " - " : " + ") + rounded + ")";
+-  return scale == 3 ? "floor(" + v + " * 0.5)" : v;
+-}
+-
+-// the comparison modes (bias 3) as kColorCompare / kAlphaCompare: gtf/gtv a > b, eqf/eqv a == b, as 0 or 1
+-const char *kColorCompareX[8] = {
+-    "(tevin_c.rgb * gtf(tevin_a.r, tevin_b.r))",
+-    "(tevin_c.rgb * eqf(tevin_a.r, tevin_b.r))",
+-    "(tevin_c.rgb * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
+-    "(tevin_c.rgb * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
+-    "(tevin_c.rgb * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
+-    "(tevin_c.rgb * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
+-    "(tevin_c.rgb * gtv(tevin_a.rgb, tevin_b.rgb))",
+-    "(tevin_c.rgb * eqv(tevin_a.rgb, tevin_b.rgb))"};
+-const char *kAlphaCompareX[8] = {
+-    "(tevin_c.a * gtf(tevin_a.r, tevin_b.r))",
+-    "(tevin_c.a * eqf(tevin_a.r, tevin_b.r))",
+-    "(tevin_c.a * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
+-    "(tevin_c.a * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 0.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 0.0))))",
+-    "(tevin_c.a * gtf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
+-    "(tevin_c.a * eqf(dot(tevin_a.rgb, vec3(1.0, 256.0, 65536.0)), dot(tevin_b.rgb, vec3(1.0, 256.0, 65536.0))))",
+-    "(tevin_c.a * gtf(tevin_a.a, tevin_b.a))",
+-    "(tevin_c.a * eqf(tevin_a.a, tevin_b.a))"};
++// a value of 0..1 wrapped as its byte wraps (byte mod 256): what a register a stage left unclamped gives as a, b or c
++std::string WrapN(const std::string &v) { return "(" + v + " - 1.0039216 * floor(" + v + " * 0.99609375))"; }
+ 
+-// an alpha comparison as 0 or 1 (AlphaFunc's operators in order: never, <, ==, <=, >, !=, >=, always)
+-std::string AlphaFuncX(unsigned f, const char *ref) {
++// one alpha comparison of the byte ab with ref (0..255) as 0 or 1 (never, <, ==, <=, >, !=, >=, always)
++std::string AlphaPassN(unsigned f, const char *ref) {
+   const std::string r = ref;
+   switch (f) {
+   case 1:
+-    return "gtf(" + r + ", prev.a)";
++    return "step(0.5, " + r + " - ab)";
+   case 2:
+-    return "eqf(prev.a, " + r + ")";
++    return "(1.0 - step(0.5, abs(ab - " + r + ")))";
+   case 3:
+-    return "(1.0 - gtf(prev.a, " + r + "))";
++    return "step(-0.5, " + r + " - ab)";
+   case 4:
+-    return "gtf(prev.a, " + r + ")";
++    return "step(0.5, ab - " + r + ")";
+   case 5:
+-    return "(1.0 - eqf(prev.a, " + r + "))";
++    return "step(0.5, abs(ab - " + r + "))";
+   case 6:
+-    return "(1.0 - gtf(" + r + ", prev.a))";
++    return "step(-0.5, ab - " + r + ")";
+   case 7:
+     return "1.0";
+   default:
+@@ -900,6 +884,49 @@
+   }
+ }
+ 
++// a comparison stage's key of a colour operand as GX compares it: R8, GR16 (green the high byte) or BGR24
++std::string CompareKey(unsigned kind, const std::string &v) {
++  if (kind == 0)
++    return "floor(" + v + ".r * 255.0 + 0.5)";
++  if (kind == 1)
++    return "floor(dot(" + v + ".rg, vec2(255.0, 65280.0)) + 0.5)";
++  return "floor(dot(" + v + ", vec3(255.0, 65280.0, 16711680.0)) + 0.5)";
++}
++
++// mix(a, b, c) with the forms the stages often take worked out here (a 0 or 1 factor, a 0 start), which xost's
++// optimiser would otherwise keep
++std::string LerpN(const std::string &a, const std::string &b, const std::string &c, bool vec) {
++  const std::string zero = vec ? "vec3(0.0)" : "0.0", one = vec ? "vec3(1.0)" : "1.0";
++  if (a == b || c == zero)
++    return a;
++  if (c == one)
++    return b;
++  if (a == zero)
++    return "(" + b + " * " + c + ")";
++  return "mix(" + a + ", " + b + ", " + c + ")";
++}
++
++// a stage's (d +- lerp + bias) * scale, the zero terms left out
++std::string Tev(const std::string &d, unsigned op, const std::string &lerp, const char *bias, const char *scale,
++                bool vec) {
++  const std::string zero = vec ? "vec3(0.0)" : "0.0";
++  std::string v;
++  if (lerp == zero)
++    v = d;
++  else if (d == zero)
++    v = op ? "-" + lerp : lerp;
++  else
++    v = d + (op ? " - " : " + ") + lerp;
++  return "((" + v + bias + ")" + scale + ")";
++}
++
++// the TEV's registers as the stages so far left them: their colour and alpha (expressions), and whether a stage
++// clamped them (0..1) or a later reader of the byte has to wrap them
++struct TevRegN {
++  std::string rgb, a;
++  bool rgbN = true, aN = true;
++};
++
+ } // namespace
+ 
+ std::string GxVertexShaderXenos(const ShaderKey &k) {
+@@ -1031,16 +1058,7 @@
+ 
+ std::string GxFragmentShaderXenos(const ShaderKey &k) {
+   std::string out = "#version 300 es\nprecision highp float;\n";
+-  out += "layout(std140) uniform PX {\n"
+-         "  vec4 colors[4];\n"
+-         "  vec4 konst[4];\n"
+-         "  vec4 alphaRef;\n"
+-         "  vec4 fogParam[2];\n"
+-         "  vec4 coordSize[8];\n"
+-         "  vec4 mapSize[8];\n"
+-         "  vec4 indScale[4];\n"
+-         "  vec4 indMtx[6];\n"
+-         "};\n";
++  out += kPixelBlockX;
+   for (int m = 0; m < 8; m++)
+     if (k.texMaps & (1u << m))
+       Add(out, "uniform sampler2D s%d;\n", m);
+@@ -1051,160 +1069,288 @@
+   if (fsel)
+     out += "in vec2 vDepth;\n";
+   out += "out vec4 oColor;\n";
+-  // helpers without control flow (xost inlines them): the wrap to 8 bits, comparisons as 0 or 1, truncation
+-  out += "float w8(float x) { return x - 256.0 * floor(x * 0.00390625); }\n"
+-         "vec3 w8(vec3 x) { return x - 256.0 * floor(x * 0.00390625); }\n"
+-         "vec4 w8(vec4 x) { return x - 256.0 * floor(x * 0.00390625); }\n"
+-         "float gtf(float a, float b) { return 1.0 - step(a, b); }\n"
+-         "float eqf(float a, float b) { return step(a, b) * step(b, a); }\n"
+-         "vec3 gtv(vec3 a, vec3 b) { return vec3(1.0) - step(a, b); }\n"
+-         "vec3 eqv(vec3 a, vec3 b) { return step(a, b) * step(b, a); }\n"
+-         "vec2 tr2(vec2 x) { return sign(x) * floor(abs(x)); }\n";
+-  for (int m = 0; m < 8; m++)
+-    if (k.texMaps & (1u << m))
+-      Add(out,
+-          "vec4 texmap%d(vec2 c) {\n"
+-          "  return floor(texture(s%d, c / (128.0 * mapSize[%d].xy), mapSize[%d].z) * 255.0 + 0.5);\n"
+-          "}\n",
+-          m, m, m, m);
+   out += "void main() {\n";
+-  out += "  vec4 prev = colors[0];\n  vec4 c0 = colors[1];\n  vec4 c1 = colors[2];\n  vec4 c2 = colors[3];\n";
+-  out += "  vec4 rastemp = vec4(0.0);\n  vec4 textemp = vec4(0.0);\n  vec4 konsttemp = vec4(0.0);\n";
+-  out += "  vec4 tevin_a, tevin_b, tevin_c, tevin_d;\n";
+-  out += "  vec2 tevcoord = vec2(0.0);\n  float alphabump = 0.0;\n";
+-  out += "  vec4 ras0 = floor(clamp(vColor0, 0.0, 1.0) * 255.0 + 0.5);\n";
+-  out += "  vec4 ras1 = floor(clamp(vColor1, 0.0, 1.0) * 255.0 + 0.5);\n";
+-  for (unsigned i = 0; i < k.numTexGens; i++)
+-    Add(out, "  vec2 fixuv%u = tr2(vTex%u.xy / (vTex%u.z == 0.0 ? 1.0 : vTex%u.z) * coordSize[%u].xy * 128.0);\n", i,
+-        i, i, i, i);
+-  for (unsigned s = 0; s < k.numIndStages && s < 4; s++) {
+-    const unsigned map = (k.indRef >> (6 * s)) & 7, coord = (k.indRef >> (6 * s + 3)) & 7;
+-    if (coord < k.numTexGens && (k.texMaps & (1u << map)))
+-      Add(out, "  vec3 iindtex%u = texmap%u(floor(fixuv%u * indScale[%u].xy)).abg;\n", s, map, coord, s);
++  // the texture coordinates in 0..1 of their maps: a projected coordinate divided by its z (the vertex keeps z at 1
++  // otherwise), as many texels as the coordinate's scale has (coordSize) over its map's size (mapSize)
++  std::string body;
++  for (unsigned i = 0; i < k.numTexGens; i++) {
++    const std::uint32_t g = k.texGen[i];
++    const bool projected = ((g >> 1) & 1) || ((g >> 4) & 7) == 1 || k.dualTex;
++    if (projected)
++      Add(body, "  vec2 uv%u = vTex%u.xy / mix(vTex%u.z, 1.0, vTex%u.z == 0.0) * coordSize[%u].xy;\n", i, i, i, i, i);
+     else
+-      Add(out, "  vec3 iindtex%u = vec3(0.0);\n", s);
++      Add(body, "  vec2 uv%u = vTex%u.xy * coordSize[%u].xy;\n", i, i, i);
+   }
++  // the indirect stages keep the hardware's texel arithmetic (128ths of a texel, the matrices' shifts): their
++  // coordinates and the indirect maps' bytes
++  if (k.numIndStages) {
++    for (unsigned i = 0; i < k.numTexGens; i++)
++      Add(body, "  vec2 fixuv%u = uv%u * 128.0;\n", i, i);
++    for (unsigned s = 0; s < k.numIndStages && s < 4; s++) {
++      const unsigned map = (k.indRef >> (6 * s)) & 7, coord = (k.indRef >> (6 * s + 3)) & 7;
++      if (coord < k.numTexGens && (k.texMaps & (1u << map)))
++        Add(body,
++            "  vec3 iindtex%u = floor(texture(s%u, floor(fixuv%u * indScale[%u].xy) / (128.0 * mapSize[%u].xy), "
++            "mapSize[%u].z).abg * 255.0 + 0.5);\n",
++            s, map, coord, s, map, map);
++      else
++        Add(body, "  vec3 iindtex%u = vec3(0.0);\n", s);
++    }
++    body += "  vec2 tevcoord = vec2(0.0);\n";
++  }
++  out += body;
++  TevRegN reg[4];  // (empty: the value the block gives the register)
++  static const char *kRegName[4] = {"prev", "c0", "c1", "c2"};
++  bool declared[4] = {false, false, false, false};
++  bool ras[2] = {false, false};
++  // a register's colour or alpha as a stage reads it: its first value from the block (0..255 there) when no stage
++  // wrote it yet; `byte` for a, b and c, which read its byte (a value a stage left unclamped wraps)
++  const auto initial = [&](unsigned r) {
++    if (!declared[r]) {
++      declared[r] = true;
++      Add(out, "  vec4 %s0 = colors[%u] * 0.0039215686;\n", kRegName[r], r);
++    }
++  };
++  const auto regColor = [&](unsigned r, bool byte) -> std::string {
++    if (reg[r].rgb.empty()) {
++      initial(r);
++      return std::string(kRegName[r]) + "0.rgb";
++    }
++    return byte && !reg[r].rgbN ? WrapN(reg[r].rgb) : reg[r].rgb;
++  };
++  const auto regAlpha = [&](unsigned r, bool byte) -> std::string {
++    if (reg[r].a.empty()) {
++      initial(r);
++      return std::string(kRegName[r]) + "0.a";
++    }
++    return byte && !reg[r].aN ? WrapN(reg[r].a) : reg[r].a;
++  };
++  // the bump alpha of the last indirect stage that took one (0 before any)
++  std::string alphabump = "0.0";
++  const auto rasName = [&](unsigned c) {
++    if (!ras[c]) {
++      ras[c] = true;
++      Add(out, "  vec4 ras%u = clamp(vColor%u, 0.0, 1.0);\n", c, c);
++    }
++    return std::string("ras") + std::to_string(c);
++  };
++  // the samples so far, by map and coordinate: two stages reading the same texel share one fetch
++  std::vector<std::pair<unsigned, std::string>> samples;
+   for (unsigned n = 0; n < k.numStages; n++) {
+     const std::uint32_t cc = k.colorEnv[n], ac = k.alphaEnv[n], order = k.order[n], ind = k.indCmd[n];
+     const unsigned map = order & 7, coord = (order >> 3) & 7, enable = (order >> 6) & 1, chan = (order >> 7) & 7;
+     const bool hasCoord = coord < k.numTexGens;
+-    Add(out, "  // stage %u\n  {\n", n);
++    Add(out, "  // stage %u\n", n);
+     const unsigned bt = ind & 3, fmt = (ind >> 2) & 3, bias = (ind >> 4) & 7, bs = (ind >> 7) & 3,
+                    mid = (ind >> 9) & 15, sw = (ind >> 13) & 7, tw = (ind >> 16) & 7, addprev = (ind >> 20) & 1;
+     const bool indirect = ind != 0 && bt < k.numIndStages;
++    std::string coordExpr;
+     if (indirect) {
+-      // "& 255/31/15/7" keeps the low bits (mod), the bump alpha's "& 248/224/240/248" the high ones
++      // as the hardware: "& 255/31/15/7" keeps the low bits (mod), the bump alpha's "& 248/224/240/248" the high ones
+       static const char *fmtMod[4] = {"", "32.0", "16.0", "8.0"};
+       static const char *alphaStep[4] = {"8.0", "32.0", "16.0", "8.0"};
+       static const char *alphaInv[4] = {"0.125", "0.03125", "0.0625", "0.125"};
+-      static const char *biasField[8] = {"", "x", "y", "xy", "z", "xz", "yz", "xyz"};
+       static const char *biasAdd[4] = {"-128.0", "1.0", "1.0", "1.0"};
+-      if (bs)
+-        Add(out, "    alphabump = floor(iindtex%u.%c * %s) * %s;\n", bt, "xxyz"[bs], alphaInv[fmt], alphaStep[fmt]);
++      if (bs) {
++        // (its low three bits are 0, so GX_ALPHA_BUMPN's "| bump >> 5" is a sum)
++        Add(out, "  float bumpb%u = floor(iindtex%u.%c * %s) * %s;\n", n, bt, "xxyz"[bs], alphaInv[fmt],
++            alphaStep[fmt]);
++        Add(out, "  float bump%u = (bumpb%u + floor(bumpb%u * 0.03125) * %s) * 0.0039215686;\n", n, n, n,
++            chan == 6 ? "1.0" : "0.0");
++        alphabump = "bump" + std::to_string(n);
++      }
++      // (every value whole: a store to part of a vector, crd.x += ..., took xost past its depth limit)
++      std::string crd = "iindtex" + std::to_string(bt);
+       if (fmt)
+-        Add(out, "    vec3 crd = mod(iindtex%u, %s);\n", bt, fmtMod[fmt]);
+-      else
+-        Add(out, "    vec3 crd = iindtex%u;\n", bt);
+-      if (bias)
+-        Add(out, "    crd.%s += %s;\n", biasField[bias], biasAdd[fmt]);
+-      out += "    vec2 trans = vec2(0.0);\n";
+-      // the matrix's shift: indMtx[r].w holds 2^-shift (a shift left where it is negative, exact)
++        crd = "mod(" + crd + ", " + fmtMod[fmt] + ")";
++      if (bias) {
++        const std::string b = biasAdd[fmt];
++        crd = "(" + crd + " + vec3(" + (bias & 1 ? b : "0.0") + ", " + (bias & 2 ? b : "0.0") + ", " +
++              (bias & 4 ? b : "0.0") + "))";
++      }
++      Add(out, "  vec3 crd%u = %s;\n", n, crd.c_str());
++      const std::string cn = "crd" + std::to_string(n), uv = "fixuv" + std::to_string(coord);
++      std::string trans = "vec2(0.0)";
++      // (>> 3, then the matrix's power-of-two scale: floor(floor(x) * w) as one floor, a deep chain xost refused)
++      const auto scaled = [&](const std::string &v, const char *shift, unsigned r) {
++        return "floor(" + v + " * (" + shift + " * min(indMtx[" + std::to_string(r) + "].w, 1.0))) * max(indMtx[" +
++               std::to_string(r) + "].w, 1.0)";
++      };
+       if (mid >= 1 && mid <= 3) {
+         const unsigned r = 2 * (mid - 1);
+-        Add(out, "    trans = floor(vec2(dot(indMtx[%u].xyz, crd), dot(indMtx[%u].xyz, crd)) * 0.125);\n", r, r + 1);
+-        Add(out, "    trans = floor(trans * indMtx[%u].w);\n", r);
++        trans = scaled("vec2(dot(indMtx[" + std::to_string(r) + "].xyz, " + cn + "), dot(indMtx[" +
++                           std::to_string(r + 1) + "].xyz, " + cn + "))",
++                       "0.125", r);
+       } else if (mid >= 5 && mid <= 7 && hasCoord) {
+-        const unsigned r = 2 * (mid - 5);
+-        Add(out, "    trans = floor(fixuv%u * crd.xx * 0.00390625);\n", coord);
+-        Add(out, "    trans = floor(trans * indMtx[%u].w);\n", r);
++        trans = scaled(uv + " * " + cn + ".xx", "0.00390625", 2 * (mid - 5));
+       } else if (mid >= 9 && mid <= 11 && hasCoord) {
+-        const unsigned r = 2 * (mid - 9);
+-        Add(out, "    trans = floor(fixuv%u * crd.yy * 0.00390625);\n", coord);
+-        Add(out, "    trans = floor(trans * indMtx[%u].w);\n", r);
++        trans = scaled(uv + " * " + cn + ".yy", "0.00390625", 2 * (mid - 9));
+       }
+       static const char *wrap[8] = {"", "32768.0", "16384.0", "8192.0", "4096.0", "2048.0", "0", "0"};
++      std::string wrapped = "vec2(0.0)";
+       if (hasCoord) {
+-        Add(out, "    vec2 wrapped = fixuv%u;\n", coord);
++        std::string x = uv + ".x", y = uv + ".y";
+         if (sw == 6)
+-          out += "    wrapped.x = 0.0;\n";
++          x = "0.0";
+         else if (sw)
+-          Add(out, "    wrapped.x = mod(wrapped.x, %s);\n", wrap[sw]);
++          x = "mod(" + x + ", " + wrap[sw] + ")";
+         if (tw == 6)
+-          out += "    wrapped.y = 0.0;\n";
++          y = "0.0";
+         else if (tw)
+-          Add(out, "    wrapped.y = mod(wrapped.y, %s);\n", wrap[tw]);
+-      } else {
+-        out += "    vec2 wrapped = vec2(0.0);\n";
++          y = "mod(" + y + ", " + wrap[tw] + ")";
++        wrapped = sw || tw ? "vec2(" + x + ", " + y + ")" : uv;
+       }
+-      out += addprev ? "    tevcoord += wrapped + trans;\n" : "    tevcoord = wrapped + trans;\n";
++      out += "  tevcoord = " + std::string(addprev ? "tevcoord + " : "") + wrapped + " + " + trans + ";\n";
++      coordExpr = "tevcoord / 128.0";
+     } else if (hasCoord) {
+-      Add(out, "    tevcoord = fixuv%u;\n", coord);
++      coordExpr = "uv" + std::to_string(coord);
+     } else {
+-      out += "    tevcoord = vec2(0.0);\n";
++      coordExpr = "vec2(0.0)";
+     }
+-    const std::string rswap = Swizzle(k.swap[ac & 3]);
+-    const std::string tswap = Swizzle(k.swap[(ac >> 2) & 3]);
+-    if (enable && (k.texMaps & (1u << map)))
+-      Add(out, "    textemp = texmap%u(tevcoord).%s;\n", map, tswap.c_str());
+-    else
+-      out += "    textemp = vec4(255.0);\n";
+-    switch (chan) {
+-    case 0:
+-      Add(out, "    rastemp = ras0.%s;\n", rswap.c_str());
+-      break;
+-    case 1:
+-      Add(out, "    rastemp = ras1.%s;\n", rswap.c_str());
+-      break;
+-    case 5:
+-      out += "    rastemp = vec4(alphabump);\n";
+-      break;
+-    case 6:
+-      // alphabump | (alphabump >> 5): its low three bits are 0, so the or is a sum
+-      out += "    rastemp = vec4(alphabump + floor(alphabump * 0.03125));\n";
+-      break;
+-    default:
+-      out += "    rastemp = vec4(0.0);\n";
+-      break;
++    // the stage's texel, its channels as the swap table orders them
++    std::string tex = "vec4(1.0)";
++    if (enable && (k.texMaps & (1u << map))) {
++      std::string name;
++      if (!indirect)
++        for (const auto &s : samples)
++          if (s.first == map && s.second == coordExpr)
++            name = "t" + std::to_string(&s - &samples[0]);
++      if (name.empty()) {
++        name = "t" + std::to_string(samples.size());
++        Add(out, "  vec4 %s = texture(s%u, (%s) / mapSize[%u].xy, mapSize[%u].z);\n", name.c_str(), map,
++            coordExpr.c_str(), map, map);
++        samples.emplace_back(map, indirect ? std::string() : coordExpr);
++      }
++      tex = name + "." + Swizzle(k.swap[(ac >> 2) & 3]);
+     }
++    const std::string rswap = Swizzle(k.swap[ac & 3]);
++    std::string rasv = "vec4(0.0)";
++    if (chan == 0 || chan == 1)
++      rasv = rasName(chan) + "." + rswap;
++    else if (chan == 5 || chan == 6)
++      rasv = "vec4(" + alphabump + ")";
+     const unsigned kc = k.konst[n] & 0xFF, ka = (k.konst[n] >> 8) & 0xFF;
+-    Add(out, "    konsttemp = vec4(%s, %s);\n", KonstColorX(kc).c_str(), KonstAlphaX(ka).c_str());
+-    const unsigned ca = (cc >> 12) & 15, cb = (cc >> 8) & 15, cc2 = (cc >> 4) & 15;
+-    const unsigned aa = (ac >> 13) & 7, ab = (ac >> 10) & 7, ac2 = (ac >> 7) & 7;
+-    Add(out, "    tevin_a = vec4(%s, %s);\n", WrapIn(kColorInX[ca], ca < 8).c_str(), WrapIn(kAlphaInX[aa], aa < 4).c_str());
+-    Add(out, "    tevin_b = vec4(%s, %s);\n", WrapIn(kColorInX[cb], cb < 8).c_str(), WrapIn(kAlphaInX[ab], ab < 4).c_str());
+-    Add(out, "    tevin_c = vec4(%s, %s);\n", WrapIn(kColorInX[cc2], cc2 < 8).c_str(),
+-        WrapIn(kAlphaInX[ac2], ac2 < 4).c_str());
+-    Add(out, "    tevin_d = vec4(%s, %s);\n", kColorInX[cc & 15], kAlphaInX[(ac >> 4) & 7]);
++    // the operands: colour inputs 0-15, alpha inputs 0-7 (GX's order)
++    const auto colorIn = [&](unsigned in, bool byte) -> std::string {
++      if (in < 8)
++        return in & 1 ? "vec3(" + regAlpha(in >> 1, byte) + ")" : regColor(in >> 1, byte);
++      switch (in) {
++      case 8:
++        return "(" + tex + ").rgb";
++      case 9:
++        return "vec3((" + tex + ").a)";
++      case 10:
++        return "(" + rasv + ").rgb";
++      case 11:
++        return "vec3((" + rasv + ").a)";
++      case 12:
++        return "vec3(1.0)";
++      case 13:
++        return "vec3(0.5019608)";
++      case 14:
++        return KonstColorN(kc);
++      default:
++        return "vec3(0.0)";
++      }
++    };
++    const auto alphaIn = [&](unsigned in, bool byte) -> std::string {
++      if (in < 4)
++        return regAlpha(in, byte);
++      switch (in) {
++      case 4:
++        return "(" + tex + ").a";
++      case 5:
++        return "(" + rasv + ").a";
++      case 6:
++        return KonstAlphaN(ka);
++      default:
++        return "0.0";
++      }
++    };
++    const unsigned ca = (cc >> 12) & 15, cb = (cc >> 8) & 15, cc2 = (cc >> 4) & 15, cd = cc & 15;
++    const unsigned aa = (ac >> 13) & 7, ab = (ac >> 10) & 7, ac2 = (ac >> 7) & 7, ad = (ac >> 4) & 7;
++    // the colour operands a and b in locals where a comparison reads them (the alpha's packed ones too)
++    const bool compares = ((cc >> 16) & 3) == 3 || (((ac >> 16) & 3) == 3 && (((ac >> 18) & 1) | ((ac >> 20) & 3) << 1) < 6);
++    std::string aExpr = colorIn(ca, true), bExpr = colorIn(cb, true);
++    if (compares) {
++      Add(out, "  vec3 a%u = %s;\n  vec3 b%u = %s;\n", n, aExpr.c_str(), n, bExpr.c_str());
++      aExpr = "a" + std::to_string(n);
++      bExpr = "b" + std::to_string(n);
++    }
++    static const char *kBias[3] = {"", " + 0.5019608", " - 0.5019608"};
++    static const char *kScale[4] = {"", " * 2.0", " * 4.0", " * 0.5"};
++    std::string colorOut, alphaOut;
++    bool colorClamped, alphaClamped;
+     {
+-      const unsigned b = (cc >> 16) & 3, op = (cc >> 18) & 1, clampOut = (cc >> 19) & 1, scale = (cc >> 20) & 3,
+-                     dest = (cc >> 22) & 3;
+-      const std::string v = b == 3 ? std::string("(tevin_d.rgb + ") + kColorCompareX[op | scale << 1] + ")"
+-                                   : RegularX("rgb", b, op, scale);
+-      Add(out, "    %s.rgb = clamp(%s, %s);\n", kDest[dest], v.c_str(),
+-          clampOut ? "vec3(0.0), vec3(255.0)" : "vec3(-1024.0), vec3(1023.0)");
++      const unsigned b = (cc >> 16) & 3, op = (cc >> 18) & 1, clampOut = (cc >> 19) & 1, scale = (cc >> 20) & 3;
++      const std::string c = colorIn(cc2, true), d = colorIn(cd, false);
++      std::string v;
++      if (b == 3) {
++        // a comparison: d + c where a > b (or ==), by keys of R8, GR16, BGR24 or each channel
++        const unsigned kind = op | scale << 1;
++        const std::string an = "a" + std::to_string(n), bn = "b" + std::to_string(n);
++        std::string pass;
++        if (kind >= 6) {
++          const std::string diff = "floor(" + an + " * 255.0 + 0.5) - floor(" + bn + " * 255.0 + 0.5)";
++          pass = kind == 6 ? "step(vec3(0.5), " + diff + ")" : "(vec3(1.0) - step(vec3(0.5), abs(" + diff + ")))";
++        } else {
++          const std::string diff = CompareKey(kind >> 1, an) + " - " + CompareKey(kind >> 1, bn);
++          pass = kind & 1 ? "(1.0 - step(0.5, abs(" + diff + ")))" : "step(0.5, " + diff + ")";
++        }
++        v = "(" + d + " + " + c + " * " + pass + ")";
++      } else {
++        v = Tev(d, op, LerpN(aExpr, bExpr, c, true), kBias[b], kScale[scale], true);
++      }
++      colorOut = clampOut ? "clamp(" + v + ", 0.0, 1.0)" : "clamp(" + v + ", -4.0, 4.0)";
++      colorClamped = clampOut;
+     }
+     {
+-      const unsigned b = (ac >> 16) & 3, op = (ac >> 18) & 1, clampOut = (ac >> 19) & 1, scale = (ac >> 20) & 3,
+-                     dest = (ac >> 22) & 3;
+-      const std::string v = b == 3 ? std::string("(tevin_d.a + ") + kAlphaCompareX[op | scale << 1] + ")"
+-                                   : RegularX("a", b, op, scale);
+-      Add(out, "    %s.a = clamp(%s, %s);\n", kDest[dest], v.c_str(), clampOut ? "0.0, 255.0" : "-1024.0, 1023.0");
++      const unsigned b = (ac >> 16) & 3, op = (ac >> 18) & 1, clampOut = (ac >> 19) & 1, scale = (ac >> 20) & 3;
++      const std::string c = alphaIn(ac2, true), d = alphaIn(ad, false);
++      std::string v;
++      if (b == 3) {
++        const unsigned kind = op | scale << 1;
++        std::string pass;
++        if (kind >= 6) {
++          const std::string diff = "floor(" + alphaIn(aa, true) + " * 255.0 + 0.5) - floor(" + alphaIn(ab, true) +
++                                   " * 255.0 + 0.5)";
++          pass = kind == 6 ? "step(0.5, " + diff + ")" : "(1.0 - step(0.5, abs(" + diff + ")))";
++        } else {
++          // the packed comparisons compare the colour operands a and b
++          const std::string an = "a" + std::to_string(n), bn = "b" + std::to_string(n);
++          const std::string diff = CompareKey(kind >> 1, an) + " - " + CompareKey(kind >> 1, bn);
++          pass = kind & 1 ? "(1.0 - step(0.5, abs(" + diff + ")))" : "step(0.5, " + diff + ")";
++        }
++        v = "(" + d + " + " + c + " * " + pass + ")";
++      } else {
++        v = Tev(d, op, LerpN(alphaIn(aa, true), alphaIn(ab, true), c, false), kBias[b], kScale[scale], false);
++      }
++      alphaOut = clampOut ? "clamp(" + v + ", 0.0, 1.0)" : "clamp(" + v + ", -4.0, 4.0)";
++      alphaClamped = clampOut;
+     }
+-    out += "  }\n";
++    Add(out, "  vec3 s%uc = %s;\n  float s%ua = %s;\n", n, colorOut.c_str(), n, alphaOut.c_str());
++    const unsigned cdst = (cc >> 22) & 3, adst = (ac >> 22) & 3;
++    reg[cdst].rgb = "s" + std::to_string(n) + "c";
++    reg[cdst].rgbN = colorClamped;
++    reg[adst].a = "s" + std::to_string(n) + "a";
++    reg[adst].aN = alphaClamped;
+   }
++  // what the last stage put out (in a register other than PREV too), as bytes: an unclamped value wraps
++  std::string rgb, alpha;
+   if (k.numStages) {
+     const unsigned cd = (k.colorEnv[k.numStages - 1] >> 22) & 3, ad = (k.alphaEnv[k.numStages - 1] >> 22) & 3;
+-    if (cd)
+-      Add(out, "  prev.rgb = %s.rgb;\n", kDest[cd]);
+-    if (ad)
+-      Add(out, "  prev.a = %s.a;\n", kDest[ad]);
++    rgb = regColor(cd, true);
++    alpha = regAlpha(ad, true);
++  } else {
++    rgb = regColor(0, true);
++    alpha = regAlpha(0, true);
+   }
+-  out += "  prev = w8(prev);\n";
++  Add(out, "  vec3 rgb = %s;\n  float alpha = %s;\n", rgb.c_str(), alpha.c_str());
+   {
+     const unsigned f0 = k.alphaTest & 7, f1 = (k.alphaTest >> 3) & 7, logic = (k.alphaTest >> 6) & 3;
+     const bool always = (f0 == 7 && f1 == 7) || (logic == 1 && (f0 == 7 || f1 == 7));
+     if (!always) {
+-      const std::string a = AlphaFuncX(f0, "alphaRef.x"), b = AlphaFuncX(f1, "alphaRef.y");
++      const std::string a = AlphaPassN(f0, "alphaRef.x"), b = AlphaPassN(f1, "alphaRef.y");
+       std::string pass;
+       switch (logic) {
+       case 0:
+@@ -1220,18 +1366,20 @@
+         pass = "(1.0 - abs(" + a + " - " + b + "))";
+         break;
+       }
+-      // (an if around a discard alone: xost kills on its predicate, no branch)
++      // the byte the hardware compares (an if around a discard alone: xost kills on its predicate, no branch)
++      out += "  float ab = floor(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5);\n";
+       out += "  if (" + pass + " < 0.5) discard;\n";
+     }
+   }
+   if (fsel) {
+-    const unsigned proj = k.fog & 1;
+-    // the window depth as gl_FragCoord.z has it: z / w of the clip position, which both interpolate exactly
++    // the fog's distance as GX works it out per pixel, ze = A / (B - (depth >> shift)): the shift's floor stays, it
++    // matters where B - depth is a few steps (a fraction worked out per vertex, tried for boot test 7, fogged the
++    // distance up to 6 levels more)
+     out += "  float zc = floor(vDepth.x / vDepth.y * 16777215.0);\n";
+-    if (proj == 0)
+-      out += "  float ze = (fogParam[0].x * 16777216.0) / (fogParam[0].z - floor(zc * fogParam[0].w));\n";
+-    else
++    if (k.fog & 1)
+       out += "  float ze = fogParam[0].x * zc / 16777216.0;\n";
++    else
++      out += "  float ze = (fogParam[0].x * 16777216.0) / (fogParam[0].z - floor(zc * fogParam[0].w));\n";
+     out += "  float fog = clamp(ze - fogParam[0].y, 0.0, 1.0);\n";
+     if (fsel == 4)
+       out += "  fog = 1.0 - exp2(-8.0 * fog);\n";
+@@ -1241,16 +1389,11 @@
+       out += "  fog = exp2(-8.0 * (1.0 - fog));\n";
+     else if (fsel == 7)
+       out += "  fog = 1.0 - fog;\n  fog = exp2(-8.0 * fog * fog);\n";
+-    out += "  float ifog = floor(fog * 256.0 + 0.5);\n";
+-    // (Blood Mist as GxFragmentShader's, by a mix rather than an if: a weight of 0 leaves the colour)
+-    out += "  vec3 fogCol = fogParam[1].xyz;\n"
+-           "  float fogRed = min(105.0, dot(fogCol, vec3(0.299, 0.587, 0.114)) * 0.75);\n"
+-           "  fogCol = mix(fogCol, vec3(fogRed, fogRed * 0.32, fogRed * 0.42), fogParam[1].w * smoothstep(0.2, 0.85, "
+-           "fog));\n";
+-    out += "  prev.rgb = floor((prev.rgb * (256.0 - ifog) + floor(fogCol + 0.5) * ifog) * 0.00390625);\n";
++    // (CubeEvil4's Blood Mist, fogParam[1].w, left out: leon360 never turns it on)
++    out += "  rgb = mix(rgb, fogParam[1].xyz * 0.0039215686, fog);\n";
+   }
+-  out += "  oColor = prev / 255.0;\n";
+-  out += "  oColor.a = alphaRef.z >= 0.0 ? alphaRef.z / 255.0 : oColor.a;\n}\n";
++  // (every ?: as a mix of the two, which xost compiles where a long chain before a branch runs it out of depth)
++  out += "  oColor = vec4(rgb, mix(alpha, alphaRef.z * 0.0039215686, alphaRef.z >= 0.0));\n}\n";
+   return out;
+ }
+ #endif
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_vk.cpp b/port/android-decomp/app/src/main/cpp/gx_vk.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-17 22:54:05.099734649 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-17 22:54:05.108188949 -0500
+@@ -3904,6 +3904,33 @@
+     if (!img || level >= img->levels)
+       return;
+     Frame &f = F();
++#ifdef LEON360_FLOAT_TEV
++    // (leon360) vulkan4xenon draws a copy into level 0 of a texture above 16x16 on the GPU when its rows are where a
++    // linear texture's are (4 KB aligned, each 64 texels' worth of bytes apart: xsdk's linear pitch); any other it
++    // tiles on the CPU at submit, which boot test 6 measured at up to half a second a picture in the movies
++    if (level == 0 && w > 16 && h > 16) {
++      const unsigned pitch = (w + 63u) & ~63u;
++      std::size_t b = 0;
++      VkDeviceSize at = 0;
++      if (!Alloc(f.staging, static_cast<VkDeviceSize>(pitch) * h * 4, 4096, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &b, &at))
++        return;
++      std::uint8_t *dst = f.staging[b].map + at;
++      if (pitch == w)
++        std::memcpy(dst, rgba, static_cast<std::size_t>(w) * h * 4);
++      else
++        for (unsigned y = 0; y < h; y++)
++          std::memcpy(dst + static_cast<std::size_t>(y) * pitch * 4, rgba + static_cast<std::size_t>(y) * w * 4,
++                      static_cast<std::size_t>(w) * 4);
++      VkBufferImageCopy region{};
++      region.bufferOffset = at;
++      region.bufferRowLength = pitch;
++      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
++      region.imageExtent = {w, h, 1};
++      vkCmdCopyBufferToImage(f.upload, f.staging[b].buffer, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
++                             &region);
++      return;
++    }
++#endif
+     const VkDeviceSize bytes = static_cast<VkDeviceSize>(w) * h * 4;
+     std::size_t b = 0;
+     VkDeviceSize at = 0;
+@@ -4042,6 +4069,35 @@
+       c.height = static_cast<unsigned>(h);
+     }
+   }
++#ifdef LEON360_FLOAT_TEV
++  // (leon360) a copy's own program (fixed::kCopyBodyX: its format, box, filter and gain alone), made the first time a
++  // copy of its kind comes (the game uses a handful); the program for all of them (copy) if it cannot be made
++  std::unordered_map<std::uint32_t, Fixed> copyPrograms;
++  const Fixed &CopyProgram(const CopyParams &p) {
++    const bool filter = p.taps[1] >= 0.0f, bright = p.gain < 0.0f;
++    const unsigned mode = static_cast<unsigned>(p.mode) & 31u;
++    const std::uint32_t key = mode | (p.half ? 32u : 0u) | (p.depth ? 64u : 0u) | (filter ? 128u : 0u) |
++                              (bright ? 256u : 0u);
++    const auto it = copyPrograms.find(key);
++    if (it != copyPrograms.end())
++      return it->second.pipeline ? it->second : copy;
++    char head[192];
++    std::snprintf(head, sizeof(head),
++                  "#version 300 es\n#define MODE %u\n#define HALF %d\n#define NEAREST %d\n#define FILTER %d\n"
++                  "#define BRIGHT %d\n",
++                  mode, p.half ? 1 : 0, p.depth ? 1 : 0, filter ? 1 : 0, bright ? 1 : 0);
++    Fixed &f = copyPrograms[key];
++    std::string error;
++    const VkColorComponentFlags all = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
++                                      VK_COLOR_COMPONENT_A_BIT;
++    if (!MakeFixed(f, fixed::kQuadVs, std::string(head) + fixed::kCopyBodyX, copyPass, all, false, &error)) {
++      GXLOG("copy program %03x (Vulkan): %s; the shared one instead", key, error.c_str());
++      FreeFixed(f);
++      return copy;
++    }
++    return f;
++  }
++#endif
+   void CopyPass(const CopyParams &p) override {
+     Image *dst = ImageOf(p.target);
+     if (!dst)
+@@ -4061,22 +4117,27 @@
+     const VkRect2D sc{{0, 0}, {static_cast<std::uint32_t>(Hi(p.tw)), static_cast<std::uint32_t>(Hi(p.th))}};
+     vkCmdSetViewport(cb, 0, 1, &vp);
+     vkCmdSetScissor(cb, 0, 1, &sc);
+-    std::vector<std::uint8_t> pc(copy.constants.bytes, 0);
++#ifdef LEON360_FLOAT_TEV
++    const Fixed &prog = CopyProgram(p);
++#else
++    const Fixed &prog = copy;
++#endif
++    std::vector<std::uint8_t> pc(prog.constants.bytes, 0);
+     const float rect[4] = {Sf(p.x), Sf(p.y), Sf(p.w), Sf(p.h)};
+     const float size[2] = {static_cast<float>(Lo(kEfbWidth)), static_cast<float>(Lo(kEfbHeight))};
+     const std::int32_t mode = p.mode, half = p.half ? 1 : 0;
+-    Put(pc, copy, "mode", mode);
+-    Put(pc, copy, "rect", rect);
+-    Put(pc, copy, "size", size);
+-    Put(pc, copy, "halfScale", half);
+-    Put(pc, copy, "gain", p.gain);
+-    Put(pc, copy, "limitY", p.limit);
+-    Put(pc, copy, "taps", p.taps);
+-    Put(pc, copy, "lineStep", p.step);
+-    Put(pc, copy, "box", p.box);
++    Put(pc, prog, "mode", mode);
++    Put(pc, prog, "rect", rect);
++    Put(pc, prog, "size", size);
++    Put(pc, prog, "halfScale", half);
++    Put(pc, prog, "gain", p.gain);
++    Put(pc, prog, "limitY", p.limit);
++    Put(pc, prog, "taps", p.taps);
++    Put(pc, prog, "lineStep", p.step);
++    Put(pc, prog, "box", p.box);
+     const VkImageView view = src.view;
+     const VkSampler s = p.depth ? nearestClamp : linearClamp;
+-    BindFixed(copy, &view, &s, 1, pc);
++    BindFixed(prog, &view, &s, 1, pc);
+     vkCmdDraw(cb, 4, 1, 0, 0);
+     EndPass();
+   }
+@@ -5856,6 +5917,11 @@
+       if (s)
+         vkDestroySampler(dev, s, nullptr);
+     FreeFixed(copy);
++#ifdef LEON360_FLOAT_TEV
++    for (auto &c : copyPrograms)
++      FreeFixed(c.second);
++    copyPrograms.clear();
++#endif
+     FreeFixed(present);
+     FreeFixed(palette);
+     FreeFixed(peek);
+diff -ruN a/port/whole/runtime/log.cpp b/port/whole/runtime/log.cpp
+--- a/port/whole/runtime/log.cpp	2026-12-17 22:54:05.110562449 -0500
++++ b/port/whole/runtime/log.cpp	2026-12-17 22:54:05.121393649 -0500
+@@ -175,6 +175,10 @@
+     va_end(copy);
+ #ifdef __ANDROID__
+     __android_log_vprint(ANDROID_LOG_INFO, "re4", fmt, ap);
++#elif defined(LEON360_XSDK)
++    // (leon360) not on the Xbox 360's stderr as well: there it is the SDK's log file on the USB drive, written at once
++    // a piece at a time on the thread that logs (boot test 6: some 25 ms a line); the line is in the log file already
++    (void) ap;
+ #else
+     fputs("[re4] ", stderr);
+     vfprintf(stderr, fmt, ap);

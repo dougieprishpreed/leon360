@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""leon360: the console's shaders compiled ahead on the PC (tools/shader_pack.cpp), so a first run doesn't stop for them.
+
+Builds tools/shader_pack.cpp against the prepared tree (tools/prepare.py) and the glslang the PC replay builds
+(tools/gx_pictures.sh: the same version the console links), runs it over a key list, then compiles each SPIR-V with
+xost as vulkan4xenon does on the console (src/shader.c compile(): xsdk's register split, the optimiser on) and writes
+vulkan4xenon's bundle as C (its tools/build_shaders.py's form, without the SPIR-V words, which the console's renderer
+makes itself). Run it in the xSDK distro:
+
+    python3 tools/shader_bundle.py [--prep DIR] [--keys LIST] [--out DIR] [--jobs N]
+
+OUT (default /opt/leon360-xsdk/work/shader-pack) gets vk-spirv.bin, CubeEvil4's SPIR-V store for game:\\shaders\\gx
+(it spares the console's glslang), and l360_shader_bundle.c, which `tools/build.py --shader-bundle FILE` links into
+the xex (it spares the console's xost: vulkan4xenon looks each SPIR-V up in it by hash before compiling). Both hold only
+code made from the key list by leon360's and CubeEvil4's shader generators; a shader the list lacks still compiles on
+the console, as before.
+"""
+import argparse
+import concurrent.futures
+import os
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+XOST = Path(os.environ.get("XOST", "/opt/leon360-xsdk/deps/xsdk/xenos-toolchain"))
+GLSLANG = Path(os.environ.get("GLSLANG_DIR", "/opt/ctr360-xsdk/glslang"))
+REPLAY_BUILD = Path(os.environ.get("BUILD", "/opt/leon360-xsdk/work/gx-pictures-build"))
+# vulkan4xenon's include/vulkan4xenon.h V4X_RESOURCE_* kinds (as its tools/build_shaders.py names them)
+RESOURCE_KINDS = {"push": "V4X_RESOURCE_PUSH_CONSTANTS", "uniform": "V4X_RESOURCE_UNIFORM_BUFFER",
+                  "sampler": "V4X_RESOURCE_SAMPLER", "push_loop": "V4X_RESOURCE_PUSH_LOOP",
+                  "uniform_loop": "V4X_RESOURCE_UNIFORM_LOOP", "comparison": "V4X_RESOURCE_COMPARISON",
+                  "instance": "V4X_RESOURCE_INSTANCE", "fixed_loop": "V4X_RESOURCE_FIXED_LOOP",
+                  "vertex_base": "V4X_RESOURCE_VERTEX_BASE"}
+
+
+def fnv1a_64(data):
+    """vulkan4xenon's hash of SPIR-V (src/shader.c): FNV-1a over the bytes of each word, low byte first."""
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = ((value ^ byte) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return value
+
+
+def build_pack(prep, out):
+    cpp = prep / "port" / "android-decomp" / "app" / "src" / "main" / "cpp"
+    lib = REPLAY_BUILD / "libre4_glslang.a"
+    generated = REPLAY_BUILD / "glslang-generated"
+    if not lib.exists():
+        sys.exit(f"shader_bundle: no {lib}: run tools/gx_pictures.sh once (it builds glslang as the console's)")
+    exe = out / "shader_pack"
+    cmd = ["clang++", "-O2", "-std=gnu++17", "-w", "-DLEON360_FLOAT_TEV=1", "-DLEON360_EFB_ROWS=480", f"-I{cpp}",
+           "-isystem", str(GLSLANG), "-isystem", str(generated), str(ROOT / "tools" / "shader_pack.cpp"),
+           str(cpp / "gx_gl_shader.cpp"), str(cpp / "gx_vk_shader.cpp"), str(cpp / "vk_shader.cpp"), str(lib),
+           "-lpthread", "-o", str(exe)]
+    subprocess.run(cmd, check=True)
+    return exe
+
+
+def lower(path):
+    """(name, hash, SPIR-V bytes, container, literals, resources, clip planes), or (name, None, message)."""
+    sys.path.insert(0, str(XOST))
+    from xasm.program import XSDK_REGISTERS
+    from xsc import native
+    spirv = path.read_bytes()
+    try:
+        container, manifest, resources = native.compile_spirv(spirv, XSDK_REGISTERS.pixel, XSDK_REGISTERS.vertex,
+                                                              True)
+    except native.CompileError as error:
+        return path.name, None, str(error)
+    resources = [tuple(r) + (0, 0) for r in resources]
+    literals, clip_planes = [], []
+    for entry in manifest:
+        if entry[0] == "block_loop":
+            _, loop, kind, dset, binding, offset, start, step = entry
+            resources.append((f"{kind}_loop", dset, binding, offset, loop, start, step))
+        elif entry[0] == "fixed_loop":
+            _, loop, passes = entry
+            resources.append(("fixed_loop", 0, 0, passes, loop, 0, 0))
+        elif entry[0] == "clip":
+            clip_planes.append((entry[2], entry[1]))
+        elif len(entry) != 2:
+            return path.name, None, f"a constant the layer doesn't set: {entry}"
+        else:
+            literals.append(entry)
+    return path.name, fnv1a_64(spirv), spirv, container, literals, resources, clip_planes
+
+
+def words(name, data, qualifier="static const"):
+    w = struct.unpack(f">{len(data) // 4}I", data)
+    lines = [f"{qualifier} uint32_t {name}[] = {{"]
+    for i in range(0, len(w), 8):
+        lines.append("\t" + ", ".join(f"0x{x:08X}" for x in w[i:i + 8]) + ",")
+    return lines + ["};"]
+
+
+def write_bundle(path, shaders):
+    src = ["// Generated by leon360 tools/shader_bundle.py; don't edit. vulkan4xenon's bundle of the console's shaders,",
+           "// compiled ahead (include/vulkan4xenon.h V4xShaderBundle).", "#include <stdbool.h>", "#include <stddef.h>",
+           "#include <stdint.h>", '#include "vulkan4xenon.h"', ""]
+    entries = []
+    for i, (name, h, spirv, container, literals, resources, clip_planes) in enumerate(shaders):
+        n = f"s{i}"
+        src += words(f"{n}_container", container) + [""]
+        lit = res = clip = "NULL"
+        if literals:
+            lit = f"{n}_literals"
+            src.append(f"static const V4xShaderLiteral {lit}[] = {{")
+            src += [f"\t{{ {reg}, {{ {', '.join(repr(float(v)) + 'f' for v in values)} }} }}," for reg, values in literals]
+            src += ["};", ""]
+        if resources:
+            res = f"{n}_resources"
+            src.append(f"static const V4xShaderResource {res}[] = {{")
+            src += [f"\t{{ {RESOURCE_KINDS[k]}, {s}, {b}, {first}, {count}, {start}, {step} }},"
+                    for k, s, b, first, count, start, step in resources]
+            src += ["};", ""]
+        if clip_planes:
+            clip = f"{n}_clip_planes"
+            src.append(f"static const V4xShaderClipPlane {clip}[] = {{")
+            src += [f"\t{{ {reg}, {plane} }}," for reg, plane in clip_planes]
+            src += ["};", ""]
+        entries.append(f"\t{{ 0x{h:016X}ull, {len(spirv)}, {n}_container, {len(container)}, {lit}, {len(literals)}, "
+                       f"{res}, {len(resources)}, {clip}, {len(clip_planes)}, false }}, /* {name} */")
+    src += ["static const V4xShader shaders[] = {"] + entries + ["};", ""]
+    src.append(f"const V4xShaderBundle v4x_shader_bundle = {{ shaders, {len(shaders)} }};")
+    path.write_text("\n".join(src) + "\n")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--prep", type=Path, default=Path("/opt/leon360-xsdk/work/prep"))
+    ap.add_argument("--keys", type=Path)
+    ap.add_argument("--out", type=Path, default=Path("/opt/leon360-xsdk/work/shader-pack"))
+    ap.add_argument("--jobs", type=int, default=8)
+    args = ap.parse_args()
+    ce4 = Path(os.environ.get("CE4", "/opt/leon360-xsdk/deps/CubeEvil4-Android"))
+    keys = args.keys or ce4 / "port" / "android-decomp" / "app" / "src" / "main" / "assets" / "gx-programs.keys"
+    out = args.out.resolve()
+    shutil.rmtree(out / "spv", ignore_errors=True)
+    (out / "spv").mkdir(parents=True, exist_ok=True)
+    exe = build_pack(args.prep.resolve(), out)
+    subprocess.run([str(exe), str(keys), str(out)], check=True)
+    spvs = sorted((out / "spv").glob("*.spv"))
+    shaders, refused = [], []
+    with concurrent.futures.ProcessPoolExecutor(args.jobs) as ex:
+        for r in ex.map(lower, spvs, chunksize=8):
+            (refused if r[1] is None else shaders).append(r)
+    for name, _, message in refused:
+        print(f"shader_bundle: xost refused {name}: {message}")
+    shaders.sort(key=lambda s: s[1])
+    write_bundle(out / "l360_shader_bundle.c", shaders)
+    size = sum(len(s[3]) for s in shaders)
+    print(f"shader_bundle: {len(shaders)} shaders in {out / 'l360_shader_bundle.c'} ({size // 1024} KB of microcode), "
+          f"{len(refused)} refused; SPIR-V store {out / 'vk-spirv.bin'} "
+          f"({(out / 'vk-spirv.bin').stat().st_size // 1024} KB)")
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
