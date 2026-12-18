@@ -45,6 +45,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <string>
@@ -146,38 +147,63 @@ struct Shot {
     unsigned width, height;
 };
 
-// A 24-bit BMP, written a row at a time (bottom-up, BGR)
+// A whole file to the USB: unbuffered, in pieces of 256 KB with a pause between them, so the game's reads from the same
+// drive get through, then synced (boot test 9: the BMPs, written a row at a time through stdio, came out cut short)
+bool writeWhole(const std::string& path, const std::vector<uint8_t>& bytes)
+{
+    FILE* f = fopen(path.c_str(), "wb");
+    if (!f) {
+        return false;
+    }
+    setvbuf(f, 0, _IONBF, 0);
+    const size_t piece = 256 * 1024;
+    size_t at = 0;
+    while (at < bytes.size()) {
+        const size_t n = bytes.size() - at < piece ? bytes.size() - at : piece;
+        if (fwrite(&bytes[at], 1, n, f) != n) {
+            break;
+        }
+        at += n;
+        xsdk_thread_sleep(5);
+    }
+    bool ok = at == bytes.size();
+    ok = fsync(fileno(f)) == 0 && ok;
+    return fclose(f) == 0 && ok;
+}
+
+// A 24-bit BMP (bottom-up, BGR), built whole and then written
 void* writeShot(void* arg)
 {
     Shot* s = (Shot*) arg;
-    if (FILE* f = fopen(s->path.c_str(), "wb")) {
-        const unsigned rowBytes = (s->width * 3 + 3) & ~3u;
-        const uint32_t imageBytes = rowBytes * s->height, fileBytes = 54 + imageBytes;
-        uint8_t head[54] = {'B', 'M'};
-        const uint32_t words[] = {fileBytes, 0, 54, 40, s->width, s->height};
-        for (int i = 0; i < 6; i++) {
-            for (int b = 0; b < 4; b++) {
-                head[2 + i * 4 + b] = (uint8_t) (words[i] >> (8 * b));
-            }
-        }
-        head[26] = 1;   // planes
-        head[28] = 24;  // bits a pixel
+    const unsigned rowBytes = (s->width * 3 + 3) & ~3u;
+    const uint32_t imageBytes = rowBytes * s->height, fileBytes = 54 + imageBytes;
+    std::vector<uint8_t> file(fileBytes, 0);
+    uint8_t* head = file.data();
+    head[0] = 'B';
+    head[1] = 'M';
+    const uint32_t words[] = {fileBytes, 0, 54, 40, s->width, s->height};
+    for (int i = 0; i < 6; i++) {
         for (int b = 0; b < 4; b++) {
-            head[34 + b] = (uint8_t) (imageBytes >> (8 * b));
+            head[2 + i * 4 + b] = (uint8_t) (words[i] >> (8 * b));
         }
-        fwrite(head, 1, sizeof head, f);
-        std::vector<uint8_t> row(rowBytes, 0);
-        for (unsigned y = s->height; y-- > 0;) {
-            const uint8_t* src = &s->rgba[(size_t) y * s->width * 4];
-            for (unsigned x = 0; x < s->width; x++) {
-                row[x * 3] = src[x * 4 + 2];
-                row[x * 3 + 1] = src[x * 4 + 1];
-                row[x * 3 + 2] = src[x * 4];
-            }
-            fwrite(row.data(), 1, rowBytes, f);
-        }
-        fclose(f);
     }
+    head[26] = 1;   // planes
+    head[28] = 24;  // bits a pixel
+    for (int b = 0; b < 4; b++) {
+        head[34 + b] = (uint8_t) (imageBytes >> (8 * b));
+    }
+    for (unsigned y = 0; y < s->height; y++) {
+        const uint8_t* src = &s->rgba[(size_t) (s->height - 1 - y) * s->width * 4];
+        uint8_t* row = &file[54 + (size_t) y * rowBytes];
+        for (unsigned x = 0; x < s->width; x++) {
+            row[x * 3] = src[x * 4 + 2];
+            row[x * 3 + 1] = src[x * 4 + 1];
+            row[x * 3 + 2] = src[x * 4];
+        }
+    }
+    std::vector<uint8_t>().swap(s->rgba);
+    const bool ok = writeWhole(s->path, file);
+    re4_log("leon360: shot %s (%u KB) %s", s->path.c_str(), fileBytes / 1024, ok ? "written" : "NOT written");
     delete s;
     return 0;
 }
@@ -313,26 +339,10 @@ void serializeChunk(const Re4GxChunk& c, uint32_t frame, std::vector<uint8_t>& o
     append(out, c.blob, c.blobBytes);
 }
 
-// Written in pieces of 256 KB with a pause between them, so the game's reads from the same USB drive get through
 void* writeDump(void* arg)
 {
     Dump* d = (Dump*) arg;
-    bool ok = false;
-    if (FILE* f = fopen(d->path.c_str(), "wb")) {
-        setvbuf(f, 0, _IONBF, 0);
-        const size_t piece = 256 * 1024;
-        size_t at = 0;
-        while (at < d->bytes.size()) {
-            const size_t n = d->bytes.size() - at < piece ? d->bytes.size() - at : piece;
-            if (fwrite(&d->bytes[at], 1, n, f) != n) {
-                break;
-            }
-            at += n;
-            xsdk_thread_sleep(5);
-        }
-        ok = at == d->bytes.size();
-        ok = fclose(f) == 0 && ok;
-    }
+    const bool ok = writeWhole(d->path, d->bytes);
     re4_log("leon360: GX dump %s (%u KB) %s", d->path.c_str(), (unsigned) (d->bytes.size() / 1024),
             ok ? "written" : "NOT written");
     delete d;

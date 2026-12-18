@@ -91,7 +91,7 @@ class Profile:
             sys.exit(f"unknown profile {name}")
 
 
-def units(prep: Path, prof: Profile):
+def units(prep: Path, prof: Profile, fastcast: Path):
     """(source, object, language, flags) for every unit."""
     tree, port = prep / "tree", prep / "port"
     run, inc = port / "whole" / "runtime", port / "whole" / "include"
@@ -100,7 +100,10 @@ def units(prep: Path, prof: Profile):
               "-fwrapv", "-fno-delete-null-pointer-checks", "-fno-aggressive-loop-optimizations",
               f"-fmacro-prefix-map={tree}/=", f"-fmacro-prefix-map={port}/=port/", "-I", str(core_inc),
               "-include", str(core_inc / "leon360_port.h")]
-    game = common + ["-std=gnu++11", "-fpermissive", "-Wno-narrowing", "-w", "-D_GLIBCXX_INCLUDE_NEXT_C_HEADERS",
+    # -fplugin: tools/fastcast, the game's float -> u8/s8/u16/s16 conversions clamp as ProDG's -mfast-cast built them
+    # (CubeEvil4: clang -fno-strict-float-cast-overflow). Not for CRI and the SDK: their compilers wrapped
+    game = common + [f"-fplugin={fastcast}",
+                     "-std=gnu++11", "-fpermissive", "-Wno-narrowing", "-w", "-D_GLIBCXX_INCLUDE_NEXT_C_HEADERS",
                      "-include", str(inc / "re4_whole_prelude.h"), "-I", str(inc), "-I", str(tree / "include"),
                      "-I", str(tree / "src")]
     # the dynamic loader calls of the runtime (module_loader, os_link, os_thread, mem1, core_api, watch) go to the
@@ -174,14 +177,21 @@ def write_yz2_structs(prep: Path, ce4: Path):
 
 def write_ninja(prep: Path, out: Path, prof: Profile, extra: list):
     lines = ["ninja_required_version = 1.10", f"builddir = {out}", ""]
+    # the l360_fastcast GCC plugin, built by the machine's g++ for this profile's compiler; units that load it wait
+    fastcast = out / "fastcast" / "l360_fastcast.so"
+    fc_src = ROOT / "tools" / "fastcast"
+    lines += ["rule fastcast", f"  command = bash {fc_src / 'build.sh'} {prof.cc[-1]} $out",
+              "  description = fastcast $out", "",
+              f"build {fastcast}: fastcast {fc_src / 'l360_fastcast.cpp'} | {fc_src / 'build.sh'}", ""]
+    plugin_flag = f"-fplugin={fastcast}"
     for lang, tool in (("c", prof.cc), ("c++", prof.cxx)):
         rule = "cc" if lang == "c" else "cxx"
         lines += [f"rule {rule}", f"  command = {shlex.join(tool)} $flags -MMD -MF $out.d -c $in -o $out",
                   "  depfile = $out.d", "  deps = gcc", f"  description = {rule} $in", ""]
     groups = {}
-    for group, src, obj, lang, flags in units(prep, prof) + extra:
+    for group, src, obj, lang, flags in units(prep, prof, fastcast) + extra:
         rule = "cxx" if lang == "c++" else "cc"  # C and assembler (.S) through gcc
-        lines.append(f"build {out / obj}: {rule} {src}")
+        lines.append(f"build {out / obj}: {rule} {src}" + (f" | {fastcast}" if plugin_flag in flags else ""))
         lines.append(f"  flags = {shlex.join(flags)}")
         groups.setdefault(group, []).append(str(out / obj))
     lines.append("")

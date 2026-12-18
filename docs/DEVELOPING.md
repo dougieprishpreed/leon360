@@ -8,8 +8,9 @@ repository: the build takes it from your CubeEvil4 checkout and changes it with 
 
 - Windows with WSL, and the CTR360-XSDK distro (or any Linux) with:
   - the xSDK toolchain (`powerpc-xsdk-elf-` GCC 15) in `/opt/ctr360-xsdk/toolchain`;
-  - Debian's `powerpc-linux-gnu` GCC and `qemu-ppc`, for the big-endian test build;
-  - Python 3, `patch`, `ninja`.
+  - Debian's `powerpc-linux-gnu` GCC and `qemu-ppc`, for the big-endian test build, with that GCC's plugin headers
+    (`gcc-14-plugin-dev-powerpc-linux-gnu`);
+  - the machine's own `g++`, Python 3, `patch`, `ninja`.
 - A checkout of CubeEvil4-Android at the commit `deps.txt` names, in `/opt/leon360-xsdk/deps/CubeEvil4-Android`.
 - Your own Resident Evil 4 disc 1 as a plain `.iso`.
 
@@ -31,6 +32,14 @@ repository: the build takes it from your CubeEvil4 checkout and changes it with 
      program image, reading the disc image, the xSDK platform, and 0004 its Vulkan renderer on vulkan4xenon).
 3. `tools/build.py --profile host|xsdk --stage all` compiles every module and links them statically
    (`tools/link_modules.py`): the 114 game modules CubeEvil4 loads as shared libraries become one program.
+   The game's units load a GCC plugin, `tools/fastcast` (built first, for that profile's compiler): it makes their
+   conversions of a float to an 8- or 16-bit integer clamp to the type's range. The game was built by ProDG with
+   `-mfast-cast`, which converts through the Gekko's quantised stores, and those clamp (-3 to 0, 300 to 255);
+   CubeEvil4 gets the same from clang's `-fno-strict-float-cast-overflow`. GCC keeps the low bits (-3 to 253). In
+   boot test 9 that turned the window light in the first area's houses white: `cEsp::ChannelSet` fades a light
+   shaft's alpha as the camera comes near, the fade goes below 0 closest in, and sixteen additive layers came out at
+   alpha 245 to 255. CRI's and the SDK's units keep GCC's conversion: their compilers wrapped too.
+   `-fplugin-arg-l360_fastcast-report=1` lists each conversion the plugin clamps.
 
 The `host` profile is a big-endian PowerPC Linux program that runs under QEMU without a picture, with the same
 address layout as the console:
