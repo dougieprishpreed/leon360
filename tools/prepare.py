@@ -480,6 +480,79 @@ def rewrite_draw_done(tree: Path) -> int:
     return 1
 
 
+# The GX library writes the FIFO a value at a time (__gx.h's GX_WRITE_U8/U32/F32: one call of the port's
+# re4_gx_put_* each). Each call reloads the ring position the call before had just stored, a load-hit-store on the
+# Xenon (the host profile of boot test 11's first build: 184,000 a frame). The library's runs of writes become one
+# call each (patch 0012, re4_gx_fifo.h): its register macros, GXBegin, GXCallDisplayList, the matrix loads and the
+# vertex functions of the game's gx.h.
+GXRUN_MARK = "/* leon360 (tools/prepare.py): FIFO writes in runs (re4_gx_fifo.h, patch 0012) */"
+GXRUN_EDITS = [
+    ("src/lib/__gx.h", [
+        ("    GX_WRITE_U8(0x10); \\\n    GX_WRITE_U32(0x1000 + (addr)); \\\n    GX_WRITE_U32(value); \\\n",
+         "    re4_gx_put_op_u32_u32(0x10, (u32)(0x1000 + (addr)), (u32)(value)); \\\n", 1),
+        ("    GX_WRITE_U8(0x61); \\\n    GX_WRITE_U32(value); \\\n",
+         "    re4_gx_put_op_u32(0x61, (u32)(value)); \\\n", 1),
+        ("    GX_WRITE_U8(a); \\\n    GX_WRITE_U8(b); \\\n    GX_WRITE_U32(c); \\\n",
+         "    re4_gx_put_u8_u8_u32((u8)(a), (u8)(b), (u32)(c)); \\\n", 5),
+    ]),
+    ("src/lib/GXGeometry.c", [
+        ("    GX_WRITE_U8(vtxfmt | type);\n    GX_WRITE_U16(nverts);\n",
+         "    re4_gx_put_u8_u16((u8)(vtxfmt | type), (u16)(nverts));\n", 1),
+    ]),
+    ("src/lib/GXDisplayList.c", [
+        ("    GX_WRITE_U8(GX_CMD_CALL_DL);\n    GX_WRITE_U32(list);\n    GX_WRITE_U32(nbytes);\n",
+         "    re4_gx_put_op_u32_u32(GX_CMD_CALL_DL, (u32)(list), (u32)(nbytes));\n", 1),
+    ]),
+    ("src/lib/GXTransform.c", [
+        ("    GX_WRITE_U8(0x10);\n    GX_WRITE_U32(reg);\n", "    re4_gx_put_op_u32(0x10, (u32)(reg));\n", 6),
+    ] + [
+        ("static void %s(%s) {\n    int r, c;\n\n    for (r = 0; r < %d; r++) {\n        for (c = 0; c < %d; c++) {\n"
+         "            re4_gx_put_f32(mtx[r][c]);\n        }\n    }\n}\n" % (name, args, rows, cols),
+         "static void %s(%s) {\n    (void) dest;\n    re4_gx_put_rows(&mtx[0][0], %d, %d, %d);\n}\n"
+         % (name, args, rows, cols, stride), 1)
+        for name, args, rows, cols, stride in [
+            ("WriteMTXPS4x3", "const register f32 mtx[3][4], register volatile f32* dest", 3, 4, 4),
+            ("WriteMTXPS3x3from3x4", "register f32 mtx[3][4], register volatile f32* dest", 3, 3, 4),
+            ("WriteMTXPS3x3", "register f32 mtx[3][3], register volatile f32* dest", 3, 3, 3),
+            ("WriteMTXPS4x2", "const register f32 mtx[2][4], register volatile f32* dest", 2, 4, 4),
+        ]
+    ]),
+    ("include/gx.h", [
+        ("    re4_gx_put_f32(x);\n    re4_gx_put_f32(y);\n    re4_gx_put_f32(z);\n",
+         "    re4_gx_put_f32x3(x, y, z);\n", 2),
+        ("    re4_gx_put_f32(s);\n    re4_gx_put_f32(t);\n", "    re4_gx_put_f32x2(s, t);\n", 1),
+        ("    re4_gx_put_u8(r);\n    re4_gx_put_u8(g);\n    re4_gx_put_u8(b);\n    re4_gx_put_u8(a);\n",
+         "    re4_gx_put_u32((u32) r << 24 | (u32) g << 16 | (u32) b << 8 | a);\n", 1),
+        ("    re4_gx_put_s16(x);\n    re4_gx_put_s16(y);\n    re4_gx_put_s16(z);\n",
+         "    re4_gx_put_u32((u32) (u16) x << 16 | (u16) y);\n    re4_gx_put_s16(z);\n", 1),
+        ("    re4_gx_put_s8(x);\n    re4_gx_put_s8(y);\n    re4_gx_put_s8(z);\n",
+         "    re4_gx_put_u8_u16((u8) x, (u16) ((u8) y << 8 | (u8) z));\n", 1),
+        ("    re4_gx_put_u16(x);\n    re4_gx_put_u16(y);\n", "    re4_gx_put_u32((u32) x << 16 | y);\n", 1),
+        ("    re4_gx_put_s16(s);\n    re4_gx_put_s16(t);\n", "    re4_gx_put_u32((u32) (u16) s << 16 | (u16) t);\n", 1),
+    ]),
+]
+
+
+def rewrite_gx_runs(tree: Path) -> int:
+    done = 0
+    for rel, edits in GXRUN_EDITS:
+        path = tree / rel
+        text = path.read_text(encoding="utf-8", errors="surrogateescape")
+        if GXRUN_MARK in text:
+            done += sum(n for _, _, n in edits)
+            continue
+        for old, new, n in edits:
+            if text.count(old) != n:
+                sys.exit(f"gx runs: {rel}: {old.splitlines()[0].strip()!r} found {text.count(old)} times, {n} expected")
+            text = text.replace(old, new)
+            done += n
+        # the mark after the first line (gx.h and __gx.h start with their #include "re4_gx_fifo.h")
+        first, rest = text.split("\n", 1)
+        text = first + "\n" + GXRUN_MARK + "\n" + rest
+        path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    return done
+
+
 def copy_port(ce4: Path, out: Path) -> int:
     port = out / "port"
     if port.exists():
@@ -548,6 +621,7 @@ def main() -> int:
     log(f"CRI: {rewrite_idct_stores(tree)} IDCT with its 16-bit stores batched (core/include/l360_idct.h)")
     log(f"skin: {rewrite_skin_loops(tree)} skinning loop with its conversions batched (core/runtime/l360_skin.c)")
     log(f"GX: {rewrite_draw_done(tree)} draw-done reported to the GX front end (patch 0012)")
+    log(f"GX: {rewrite_gx_runs(tree)} runs of FIFO writes made one call each (patch 0012)")
     log(f"port code copied, {copy_port(args.ce4, out)} leon360 patches applied")
     return 0
 

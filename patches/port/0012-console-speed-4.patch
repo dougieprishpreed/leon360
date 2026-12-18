@@ -1,6 +1,27 @@
+diff -ruN a/port/whole/include/re4_gx_fifo.h b/port/whole/include/re4_gx_fifo.h
+--- a/port/whole/include/re4_gx_fifo.h	2026-12-18 17:46:32.954641635 -0500
++++ b/port/whole/include/re4_gx_fifo.h	2026-12-18 17:46:32.960700334 -0500
+@@ -25,6 +25,17 @@
+ void re4_gx_put_s16(short v);
+ void re4_gx_put_s32(int v);
+ void re4_gx_put_f32(float v);
++/* leon360 (patch 0012): the GX library's runs of writes in one call each (tools/prepare.py: __gx.h's register macros,
++ * GXBegin, GXCallDisplayList, the matrix loads, gx.h's vertex functions). Each single write reloaded the ring
++ * position the write before had just stored, a load-hit-store on the Xenon. */
++void re4_gx_put_op_u32(unsigned char op, unsigned int v);                       /* BP register: 0x61, value */
++void re4_gx_put_op_u32_u32(unsigned char op, unsigned int a, unsigned int b);  /* XF register, list call */
++void re4_gx_put_u8_u8_u32(unsigned char a, unsigned char b, unsigned int c);   /* CP register */
++void re4_gx_put_u8_u16(unsigned char a, unsigned short b);                      /* GXBegin */
++void re4_gx_put_f32x2(float a, float b);
++void re4_gx_put_f32x3(float a, float b, float c);
++/* `rows` rows of `cols` floats, `stride` floats apart, as they are in memory (the matrix loads) */
++void re4_gx_put_rows(const float* m, unsigned int rows, unsigned int cols, unsigned int stride);
+ /* The owner of the draws that follow (patch 0137, re4_gx_frame.h RE4_GX_OP_OWNER). */
+ void re4_gx_put_owner(unsigned int object, unsigned int function, unsigned int table, unsigned int life);
+ /* The figures' real-time shadows go on the scene here (runtime/rt_shadow.cpp, re4_gx_frame.h RE4_GX_OP_SHADOW):
 diff -ruN a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
---- a/port/whole/runtime/gx_decode.cpp	2026-12-18 17:34:59.515731783 -0500
-+++ b/port/whole/runtime/gx_decode.cpp	2026-12-18 17:34:59.523659883 -0500
+--- a/port/whole/runtime/gx_decode.cpp	2026-12-18 17:46:32.917266636 -0500
++++ b/port/whole/runtime/gx_decode.cpp	2026-12-18 17:46:32.925266636 -0500
 @@ -118,6 +118,27 @@
      return hashBytes((const u8*) w, (size_t) n * 4, 0x5245344758ull);
  }
@@ -226,8 +247,8 @@ diff -ruN a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
  {
      publishRing();
 diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
---- a/port/whole/runtime/gx_fifo.cpp	2026-12-18 17:34:59.526549183 -0500
-+++ b/port/whole/runtime/gx_fifo.cpp	2026-12-18 17:34:59.533608183 -0500
+--- a/port/whole/runtime/gx_fifo.cpp	2026-12-18 17:46:32.932248835 -0500
++++ b/port/whole/runtime/gx_fifo.cpp	2026-12-18 17:46:32.939448035 -0500
 @@ -23,6 +23,7 @@
  #include <atomic>
  #include <stdint.h>
@@ -270,7 +291,7 @@ diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
      const u8 b[4] = {(u8) (v >> 24), (u8) (v >> 16), (u8) (v >> 8), (u8) v};
      put(b, 4);
  }
-@@ -364,6 +379,11 @@
+@@ -364,11 +379,170 @@
  
  void re4_gx_put_f32(float v)
  {
@@ -282,7 +303,166 @@ diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
      u32 bits;
      memcpy(&bits, &v, 4);
      re4_gx_put_u32(bits);
-@@ -545,17 +565,44 @@
+ }
+ 
++// leon360 (patch 0012): the GX library's runs of writes in one call each (re4_gx_fifo.h; tools/prepare.py makes the
++// library call them): one load and one store of the ring's position for the run. When the run doesn't fit, or the
++// FIFO isn't the decoder thread's ring, the values go one by one as before.
++static inline bool ringWanted()
++{
++    return re4gx::decoderThread > 0 && linked();
++}
++
++void re4_gx_put_op_u32(unsigned char op, unsigned int v)
++{
++    u32 pos;
++    u8* to;
++    if (ringWanted() && (to = re4gx::ringClaim(5, &pos))) {
++        to[0] = op;
++        re4gx::putBE32(to + 1, v);
++        re4gx::ringCommit(pos + 5);
++        gQueued = true;
++        return;
++    }
++    re4_gx_put_u8(op);
++    re4_gx_put_u32(v);
++}
++
++void re4_gx_put_op_u32_u32(unsigned char op, unsigned int a, unsigned int b)
++{
++    u32 pos;
++    u8* to;
++    if (ringWanted() && (to = re4gx::ringClaim(9, &pos))) {
++        to[0] = op;
++        re4gx::putBE32(to + 1, a);
++        re4gx::putBE32(to + 5, b);
++        re4gx::ringCommit(pos + 9);
++        gQueued = true;
++        return;
++    }
++    re4_gx_put_u8(op);
++    re4_gx_put_u32(a);
++    re4_gx_put_u32(b);
++}
++
++void re4_gx_put_u8_u8_u32(unsigned char a, unsigned char b, unsigned int c)
++{
++    u32 pos;
++    u8* to;
++    if (ringWanted() && (to = re4gx::ringClaim(6, &pos))) {
++        to[0] = a;
++        to[1] = b;
++        re4gx::putBE32(to + 2, c);
++        re4gx::ringCommit(pos + 6);
++        gQueued = true;
++        return;
++    }
++    re4_gx_put_u8(a);
++    re4_gx_put_u8(b);
++    re4_gx_put_u32(c);
++}
++
++void re4_gx_put_u8_u16(unsigned char a, unsigned short b)
++{
++    u32 pos;
++    u8* to;
++    if (ringWanted() && (to = re4gx::ringClaim(3, &pos))) {
++        to[0] = a;
++        to[1] = (u8) (b >> 8);
++        to[2] = (u8) b;
++        re4gx::ringCommit(pos + 3);
++        gQueued = true;
++        return;
++    }
++    re4_gx_put_u8(a);
++    re4_gx_put_u16(b);
++}
++
++// `n` (2 or 3) floats: stored from their registers where their place is aligned (the ring is malloc'd: its address
++// and the position agree on alignment); otherwise all stored to the stack before any is read back as an integer, so
++// the Xenon stalls once for them rather than once each
++static inline bool putFloats(float a, float b, float c, u32 n)
++{
++    u32 pos;
++    u8* to;
++    if (!ringWanted() || !(to = re4gx::ringClaim(n * 4, &pos))) {
++        return false;
++    }
++#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    if (!(pos & 3)) {
++        float* f = (float*) to;
++        f[0] = a;
++        f[1] = b;
++        if (n == 3) {
++            f[2] = c;
++        }
++    } else
++#endif
++    {
++        float v[3] = {a, b, c};
++        __asm__ __volatile__("" : : "r"(v) : "memory");  // the three stores before the first load
++        u32 w[3];
++        memcpy(w, v, sizeof(w));
++        for (u32 i = 0; i < n; i++) {
++            re4gx::putBE32(to + 4 * i, w[i]);
++        }
++    }
++    re4gx::ringCommit(pos + n * 4);
++    gQueued = true;
++    return true;
++}
++
++void re4_gx_put_f32x2(float a, float b)
++{
++    if (!putFloats(a, b, 0.0f, 2)) {
++        re4_gx_put_f32(a);
++        re4_gx_put_f32(b);
++    }
++}
++
++void re4_gx_put_f32x3(float a, float b, float c)
++{
++    if (!putFloats(a, b, c, 3)) {
++        re4_gx_put_f32(a);
++        re4_gx_put_f32(b);
++        re4_gx_put_f32(c);
++    }
++}
++
++void re4_gx_put_rows(const float* m, unsigned int rows, unsigned int cols, unsigned int stride)
++{
++    u32 pos;
++    u8* to;
++    const u32 n = rows * cols * 4;
++    if (ringWanted() && (to = re4gx::ringClaim(n, &pos))) {
++        // the floats' bits as they are in memory: no conversion
++        const bool aligned = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ && !(pos & 3);
++        for (u32 r = 0; r < rows; r++) {
++            for (u32 c = 0; c < cols; c++, to += 4) {
++                u32 w;
++                memcpy(&w, m + r * stride + c, 4);
++                if (aligned) {
++                    *(u32*) to = w;
++                } else {
++                    re4gx::putBE32(to, w);
++                }
++            }
++        }
++        re4gx::ringCommit(pos + n);
++        gQueued = true;
++        return;
++    }
++    for (u32 r = 0; r < rows; r++) {
++        for (u32 c = 0; c < cols; c++) {
++            re4_gx_put_f32(m[r * stride + c]);
++        }
++    }
++}
++
+ void* re4_gx_register_block(unsigned int paddr)
+ {
+     switch (paddr) {
+@@ -545,17 +719,44 @@
      return gDepthCells[cy * RE4_GX_DEPTH_W + cx] & 0x00FFFFFF;
  }
  
@@ -330,9 +510,9 @@ diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
      }
      if (gPendingToken.exchange(false)) {
 diff -ruN a/port/whole/runtime/gx_internal.h b/port/whole/runtime/gx_internal.h
---- a/port/whole/runtime/gx_internal.h	2026-12-18 17:34:59.536152183 -0500
-+++ b/port/whole/runtime/gx_internal.h	2026-12-18 17:34:59.542174283 -0500
-@@ -54,6 +54,74 @@
+--- a/port/whole/runtime/gx_internal.h	2026-12-18 17:46:32.944864235 -0500
++++ b/port/whole/runtime/gx_internal.h	2026-12-18 17:46:32.951526635 -0500
+@@ -54,6 +54,105 @@
  // what the GP did, or changes memory it may still read.
  void sync();
  
@@ -381,6 +561,37 @@ diff -ruN a/port/whole/runtime/gx_internal.h b/port/whole/runtime/gx_internal.h
 +        publishRing();
 +    }
 +    return true;
++}
++
++// `n` bytes of the ring at once, for a run of values in one call (gx_fifo.cpp re4_gx_put_op_u32 ...): where they go
++// (*pos: their position), or NULL when they don't fit before the ring's end or the decoder's position (the caller
++// then queues them value by value). ringCommit(*pos + n) once they are written.
++inline uint8_t* ringClaim(uint32_t n, uint32_t* pos)
++{
++    const uint32_t p = gRingPos;
++    const uint32_t at = p & (kRingBytes - 1);
++    if ((int32_t) (gRingRoom - (p + n)) < 0 || at + n > kRingBytes) {
++        return nullptr;
++    }
++    *pos = p;
++    return gRing + at;
++}
++
++inline void ringCommit(uint32_t end)
++{
++    gRingPos = end;
++    if (end - gRingShown >= kPublishBytes) {
++        publishRing();
++    }
++}
++
++// A word big-endian at `to` (any alignment)
++inline void putBE32(uint8_t* to, uint32_t v)
++{
++    to[0] = (uint8_t) (v >> 24);
++    to[1] = (uint8_t) (v >> 16);
++    to[2] = (uint8_t) (v >> 8);
++    to[3] = (uint8_t) v;
 +}
 +
 +// A float, when its place in the ring is word-aligned (a float store, no conversion through memory); false otherwise

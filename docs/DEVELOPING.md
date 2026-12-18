@@ -209,6 +209,12 @@ frames of play in r100) showed where the rest went. The changes for boot test 11
   bytes into a buffer, and `put()` and `queue()` copied them into the decoder's ring. That was 40 % of the game
   thread's modelled cost. Now the value goes straight into the ring when it fits before the ring's end, as a word
   (or a float) when aligned.
+- Runs of FIFO writes. Each write still reloaded the ring position the write before had just stored, a
+  load-hit-store per call (184,000 a frame). `tools/prepare.py` (`rewrite_gx_runs`) turns the GX library's runs into
+  one call each (`re4_gx_fifo.h`): the register macros of `__gx.h` (BP, XF, CP), `GXBegin`, `GXCallDisplayList`,
+  the matrix loads (`re4_gx_put_rows` copies the floats' bits as they are in memory) and the vertex functions of the
+  game's `gx.h`. Floats at unaligned places are all stored before any is read back, so the Xenon stalls once for a
+  vertex, not once per float. The decoder sees the same bytes: the host run's stream statistics are unchanged.
 - The skinning loops (`CalcSk1_x`, `CalcSk1_x2`: CubeEvil4's C `Sk1Loop` for the paired-single assembly). Six
   conversions through memory a vertex, 136,000 load-hit-stores a frame. `tools/prepare.py` renames the loop
   `Sk1Loop_ref` and calls `core/runtime/l360_skin.c` in its place. It works through blocks of 32 vertices:
