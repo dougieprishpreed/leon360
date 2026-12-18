@@ -130,14 +130,22 @@ its time drawing, presenting and waiting for the game, the shaders compiled, and
 | Test | Result |
 |---|---|
 | boot test 4 (2026-12-17) | boots, sound, controller, 29.5 pictures a second at the title; the picture's centre black, a frame of bars around it; the yes/no dialogs drew |
-| boot test 5 (2026-12-17) | staged: 16:9 at 2x, the debug meters and room menu off, every EFB pass on the whole EFB, shots and GX dumps |
+| boot test 5 (2026-12-17) | the same bars and black picture; the console's shot showed the display copy itself black but for the debug meters; GPU 61 ms a picture at 2x on the title (14.6 at 1x in boot test 4), 23 pictures a second; a pause at the start |
+| boot test 6 (2026-12-17) | staged: the matrix indices read in order, the debug meters off for real, the fixed shaders from the SPIR-V store, vulkan4xenon's profile build |
 
-Boot test 4's frame was the debug build's meters (`RE4_DEBUG_HUD`, now 0 as in CubeEvil4's app). Its black centre is
-still open: the GX shaders agree with their SPIR-V when xost's microcode is simulated (`tools/xenos_sim.py`), the
-renderer is byte-order neutral, a Vulkan trace of a gameplay frame keeps the EFB's depth out of the copies' eDRAM
-tiles, and the log has no vulkan4xenon refusal (its one depth-loss line fits vulkan4xenon forgetting eDRAM after the
-system UI drew). Boot test 5 drops the EFB passes on a part of the EFB (the main thing left that dusklight-xenon's
-renderer never does) and brings back console dumps to replay on the PC.
+Both causes were in leon360's own code:
+- **The black picture**: the float TEV's vertex shaders read a vertex's matrix indices (`R8G8B8A8_USCALED`) backwards
+  on the big-endian console (`.wzyx`), as if the core wrote them as words in the CPU's byte order; it writes bytes in
+  order on either host. Every draw with matrix indices in its vertices (the logos, the title, the menus, the HUD) took
+  the wrong matrices. The PC replay never ran that branch; forced on the PC, it blacks out the same screens
+  (`tools/gx_pictures.sh`, logo frame brightness 40 to 0).
+- **The bars**: the debug build's meters. The core reads `RE4_DEBUG_HUD` when its library loads, before `main()` sets
+  it; `main()` now calls `re4_state_trace_reconfigure()` after its defaults, as CubeEvil4's `re4_core_start` does.
+
+Still open: the GPU time at 2x, which boot test 6's vulkan4xenon profile (`V4X_PROFILE=1`, `vulkan4xenon: profile`
+lines in default.log every 10 s, one line per render pass once) should explain, and whether the 3D in the first area
+draws: boot test 4 reached it but the report didn't single it out, and with the bug above forced, the PC's first-area
+frame keeps its 3D (only the HUD goes).
 
 ## The disc image
 

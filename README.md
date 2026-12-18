@@ -8,7 +8,7 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with picture, sound and controller, but the first console tests showed the 3D scenes black, and that fix has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
+**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, but the console tests so far showed most of the picture black. The cause has been found and fixed, but the fix has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
 
 ## Picture
 

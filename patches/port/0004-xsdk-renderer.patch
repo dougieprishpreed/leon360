@@ -200,13 +200,13 @@ diff -ruN a/port/android-decomp/app/src/main/cpp/gx_gl_shader.cpp b/port/android
 +  const bool vertex = Has(k, 1u << 12);
 +  std::string s = n < 4 ? (vertex ? "aMtxA" : "uMtxA") : n < 8 ? (vertex ? "aMtxB" : "uMtxB") : "uMtxC";
 +  s += '.';
-+  // a vertex's words in the CPU's byte order, which R8G8B8A8 reads byte by byte: on the big-endian console the low
-+  // byte (the first index of the word) is the last component; the draw's are pushed in the indices' order
-+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-+  const char *order = vertex && n < 8 ? "wzyx" : "xyzw";
-+#else
++  // a vertex's indices are bytes in the indices' order (re4_gx_frame.h MATRIX: written byte by byte on either byte
++  // order), which R8G8B8A8 reads in address order, the first index in x; the draw's are pushed in the same order.
++  // Boot tests 4 and 5 read a vertex's backwards on the console (.wzyx, as if they were words in the CPU's byte
++  // order, as CubeEvil4's integer shaders read them): every draw with matrix indices in its vertices took the wrong
++  // matrices, and the logos, the title, the menus and the HUD stayed black. The PC (gx_pictures.sh with .wzyx forced)
++  // showed the same.
 +  const char *order = "xyzw";
-+#endif
 +  s += order[n < 8 ? n & 3 : 0];
 +  return "mod(" + s + ", 64.0)";
 +}

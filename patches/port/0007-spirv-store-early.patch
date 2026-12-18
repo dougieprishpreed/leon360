@@ -1,0 +1,15 @@
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_vk.cpp b/port/android-decomp/app/src/main/cpp/gx_vk.cpp
+--- a/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-17 21:03:45.459054842 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_vk.cpp	2026-12-17 21:03:45.480559142 -0500
+@@ -517,6 +517,11 @@
+ 
+ } // namespace
+ 
++// leon360: the SPIR-V store opened before the renderer starts (core/render/l360_render.cpp), so the fixed shaders
++// InitHalves makes come from it too, not from glslang at every start (boot test 5: 6 shaders, 1.2 s, before the first
++// picture); SetProgramCache opens the same file again, which keeps it as it is
++void VkOpenSpirvStore(const std::string &folder) { Spirv().Open(folder + "/vk-spirv.bin"); }
++
+ struct VkRenderer final : GxCore {
+   VkRenderer() : GxCore(GxApi::kVulkan), shared(TheDevice()), vk(shared->vk), heap(shared->heap) { GxSetSoftAlpha(true); }
+   ~VkRenderer() override { Release(); }

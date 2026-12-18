@@ -66,9 +66,17 @@ rows, so at 2x its colour and depth take 1920 of eDRAM's 2048 tiles and no EFB p
 CubeEvil4's 16:9 (`L360_ASPECT=16:9`: rows 56..391 of 448 fill the screen, the HUD laid out for them). `main.cpp`
 sets CubeEvil4's app defaults the core alone doesn't: `RE4_DEBUG_HUD=0` (the debug build's meters, which boot test 4
 showed as a frame around the picture) and `RE4_ROOM_MENU=0` (no debug room menu), and `RE4_GX_VK_PART=0`: every EFB
-pass on the whole EFB, as dusklight-xenon's renderer draws. Boot test 4 drew most EFB passes on a part of the EFB and
-its 3D stayed black; vulkan4xenon accepted those passes (no "not supported" line), so whether that was the cause is
-open until a console run without them.
+pass on the whole EFB, as dusklight-xenon's renderer draws. The core reads some switches when its library loads, before
+`main()` runs: `main()` calls `re4_state_trace_reconfigure()` after setting them (boot test 5 kept the meters without
+it).
+
+The PC replay runs the renderer's little-endian code only: a branch on the byte order (`__BYTE_ORDER__`) in the
+renderer is tested on the console alone. To check one on the PC, force it in a copy of the prepared tree and draw the
+dumps (boot test 5's black screens came from such a branch: the vertex matrix indices read backwards).
+
+vulkan4xenon's profile build (`make V4X_PROFILE=1` in a copy of its checkout, then `V4X=<copy> tools/build.py
+--profile xsdk`) logs every 10 s in default.log what its submit spent and, once, each render pass of a picture with
+its GPU time (vulkan4xenon docs/ROADMAP.md, milestone 29). Boot test 6 is such a build.
 
 Seeing the console's pictures on the PC:
 

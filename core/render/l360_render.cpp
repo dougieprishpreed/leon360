@@ -58,6 +58,10 @@ extern "C" long re4_trace_free_at(void);
 extern "C" void re4_gx_mark(void);
 // a function the game thread calls at each of its frames (pad.cpp)
 extern "C" void re4_add_frame_hook(void (*hook)(unsigned));
+namespace re4gx {
+// the Vulkan renderer's SPIR-V store opened (gx_vk.cpp, patches/port/0007)
+void VkOpenSpirvStore(const std::string& folder);
+}  // namespace re4gx
 
 namespace {
 
@@ -353,6 +357,10 @@ void* renderThread(void*)
         // rather than read the letterbox bars, and the life gauge in the band's bottom right corner
         gx.SetShownRows(56, 392);
         re4_core_set_hud_layout(56 | 392 << 16, 10000, 0);
+    }
+    // the SPIR-V store before the renderer starts, so the fixed shaders it makes now come from it (patch 0007)
+    if (folderThere(kShaderFolder) && folderThere(kProgramFolder)) {
+        re4gx::VkOpenSpirvStore(kProgramFolder);
     }
     std::string error;
     if (!gx.InitHalves(2 * view.scale, &error)) {

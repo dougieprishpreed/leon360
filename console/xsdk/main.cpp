@@ -47,6 +47,7 @@ extern "C" void re4_add_frame_hook(void (*hook)(unsigned));
 extern "C" int l360_log_write(int fd, const char* text, int length);
 extern "C" int l360_render_start(void);
 extern "C" unsigned re4_core_room(void);  // core_bridge.cpp, patches/port/0005
+extern "C" void re4_state_trace_reconfigure(void);  // state_trace.cpp: its switches read again
 
 namespace {
 
@@ -441,6 +442,9 @@ int main()
     // render areas path: a part is loaded, drawn and resolved alone), so this rules that path out. A part pass on a
     // framebuffer past eDRAM would be refused outright (vulkan4xenon docs/SUPPORT.md, "Render areas")
     setenv("RE4_GX_VK_PART", "0", 0);
+    // the core's switches read when its library loads (state_trace.cpp configure(): RE4_DEBUG_HUD among them) read
+    // again, as CubeEvil4's re4_core_start does after the app sets them: boot test 5 still showed the debug meters
+    re4_state_trace_reconfigure();
     re4_set_data_dir("game:");
     l360_modules_init();
     re4_add_frame_hook(frameHook);
