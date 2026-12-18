@@ -224,7 +224,9 @@ def main() -> int:
         # the console by glslang; leon360's glue in core/render
         cpp = prep / "port" / "android-decomp" / "app" / "src" / "main" / "cpp"
         texpack = prep / "port" / "tools" / "texpack"
-        rflags = ["-O2", "-g1", *prof.arch, *prof.defines, *prof.system, "-std=gnu++17", "-w", "-DRE4_GX_VULKAN=1", "-DLEON360_FLOAT_TEV=1",
+        # LEON360_EFB_ROWS (patch 0006): the EFB 480 rows high, so at 2x colour and depth fit eDRAM (l360_render.cpp)
+        rflags = ["-O2", "-g1", *prof.arch, *prof.defines, *prof.system, "-std=gnu++17", "-w", "-DRE4_GX_VULKAN=1",
+                  "-DLEON360_FLOAT_TEV=1", "-DLEON360_EFB_ROWS=480",
                   "-I", str(cpp), "-I", str(texpack),
                   "-I", str(prep / "port" / "whole" / "runtime"), "-isystem", f"{V4X}/include",
                   "-isystem", f"{V4X}/third_party/vulkan-headers/include", "-isystem", GLSLANG,

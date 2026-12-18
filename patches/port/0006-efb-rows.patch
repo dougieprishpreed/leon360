@@ -1,0 +1,17 @@
+diff -ruN a/port/android-decomp/app/src/main/cpp/gx_core.h b/port/android-decomp/app/src/main/cpp/gx_core.h
+--- a/port/android-decomp/app/src/main/cpp/gx_core.h	2026-12-17 18:02:31.220027371 -0500
++++ b/port/android-decomp/app/src/main/cpp/gx_core.h	2026-12-17 18:02:31.220274471 -0500
+@@ -26,7 +26,13 @@
+ namespace re4gx {
+ 
+ constexpr int kEfbWidth = 640;
++// leon360: LEON360_EFB_ROWS caps the EFB's rows (the game draws and copies above row 448); at 2x 640 x 480 with
++// depth takes 1920 of the Xbox 360's 2048 eDRAM tiles, 528 rows would make every EFB pass a tiled pass
++#ifdef LEON360_EFB_ROWS
++constexpr int kEfbHeight = LEON360_EFB_ROWS;
++#else
+ constexpr int kEfbHeight = 528;
++#endif
+ constexpr unsigned kTlutBytes = 0x80000;
+ 
+ inline float AsFloat(std::uint32_t v) {

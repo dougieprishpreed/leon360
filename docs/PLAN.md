@@ -64,7 +64,7 @@ The image end must stay below 0x8BBD0000 (largest end known to start on hardware
   switched by an xSDK-ABI context switch (`r14-r31` as 64-bit, `f14-f31`, `v20-v31`, CR, LR; r13 untouched).
 - Disc: read straight from the ISO through its FST (one open file; reads in large pieces, never 1 KB stdio).
 - Video: retraces from a 59.94 Hz clock (the display's own vsync is a later step), GX chunks to the render thread.
-- Renderer (done, untested on hardware): CubeEvil4's GX core and Vulkan back end on vulkan4xenon (patch 0004: the
+- Renderer (draws on hardware, 3D still black in boot test 4): CubeEvil4's GX core and Vulkan back end on vulkan4xenon (patch 0004: the
   display's surface through VK_KHR_display, the loader linked in, float-only shaders for xost, the matrix indices as
   bytes). A program's shaders are compiled on the console the first time (glslang, then xost) and both results kept
   on the USB: the Xenos microcode by vulkan4xenon (`game:\shaders\xsc-...`), the SPIR-V by CubeEvil4's program cache
@@ -122,7 +122,22 @@ its time drawing, presenting and waiting for the game, the shaders compiled, and
 - The GX decoder's output on the host (`L360_GX_CHECK=1`, `L360_GX_VERIFY=1`): in r100, 91.9 % of meshes of 32+
   vertices are coherent (0.102 step against box; 3.1 % before the byte order fix); the fast converters and the
   per-attribute conversion give the same bytes as CubeEvil4's for every component and every draw checked.
-- Renderer replay of the dumped chunks on the PC.
+- Renderer replay of the dumped chunks on the PC (`tools/gx_pictures.sh`): the first area draws correctly in 16:9 at
+  2x with the console's float shaders.
+
+## Console tests
+
+| Test | Result |
+|---|---|
+| boot test 4 (2026-12-17) | boots, sound, controller, 29.5 pictures a second at the title; the picture's centre black, a frame of bars around it; the yes/no dialogs drew |
+| boot test 5 (2026-12-17) | staged: 16:9 at 2x, the debug meters and room menu off, every EFB pass on the whole EFB, shots and GX dumps |
+
+Boot test 4's frame was the debug build's meters (`RE4_DEBUG_HUD`, now 0 as in CubeEvil4's app). Its black centre is
+still open: the GX shaders agree with their SPIR-V when xost's microcode is simulated (`tools/xenos_sim.py`), the
+renderer is byte-order neutral, a Vulkan trace of a gameplay frame keeps the EFB's depth out of the copies' eDRAM
+tiles, and the log has no vulkan4xenon refusal (its one depth-loss line fits vulkan4xenon forgetting eDRAM after the
+system UI drew). Boot test 5 drops the EFB passes on a part of the EFB (the main thing left that dusklight-xenon's
+renderer never does) and brings back console dumps to replay on the PC.
 
 ## The disc image
 

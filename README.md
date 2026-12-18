@@ -8,7 +8,14 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, not yet tried on a console.** The Xbox 360 build now has the picture (CubeEvil4's renderer on vulkan4xenon), the sound and the controller, and it builds and links, but nobody has played it on the hardware yet: expect it not to work the first time. Discs 2 and 3 come once disc 1 is playable.
+**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with picture, sound and controller, but the first console tests showed the 3D scenes black, and that fix has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
+
+## Picture
+
+The game is drawn at twice the GameCube's resolution and shown in 16:9 at 720p: the rows the GameCube version shows between its widescreen black bars fill the whole screen. To change that, put a text file named `leon360.env` next to `default.xex` with one or both of these lines:
+
+- `L360_ASPECT=4:3`: the GameCube's whole 4:3 picture, with black bars at the sides.
+- `L360_SCALE=1`: the GameCube's own resolution, lighter on the console.
 
 The first time each graphics effect appears it is compiled on the console, which shows as a short stutter. The results are kept in a `shaders` folder next to `default.xex`, so it happens once, and an area you have been to before gets its effects ready before they show. Keep the `shaders` folder when you put a new `default.xex` on the drive.
 
@@ -23,6 +30,8 @@ Where the console can't keep up, the game leaves out a picture now and then rath
 ## Putting it on the console
 
 Make a folder on the console's drive (for example `Apps\leon360`) and put `default.xex` and your disc 1 `.iso` in it. The `.iso` can have any name: leon360 finds it by its contents. Start `default.xex` from your dashboard.
+
+While leon360 is being tested, it saves a few pictures of what it shows, and two of the GameCube's frames, into a `shots` folder next to `default.xex`. Each one costs a short pause.
 
 Nothing is converted or extracted: the console reads the disc image as it is.
 

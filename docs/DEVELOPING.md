@@ -57,9 +57,34 @@ vertices lie close together) and `L360_GX_VERIFY=1` compares the fast vertex con
 
 The `xsdk` profile is the console's `default.xex`. Besides the game it builds CubeEvil4's GX renderer (`RENDER` in
 `tools/build.py`, `core/render`) and links vulkan4xenon and glslang. `console/xsdk/main.cpp` runs the threads: the
-game, the picture (`core/render/l360_render.cpp`: each chunk of GX work the core finishes is drawn and shown 4:3 in
+game, the picture (`core/render/l360_render.cpp`: each chunk of GX work the core finishes is drawn and shown in
 1280 x 720), the sound (the core's 32 kHz stereo resampled to xsdk's 48 kHz frames) and the controller (the first
 connected one as GameCube controller 1).
+
+The picture's defaults: the EFB at twice the GameCube's resolution (`L360_SCALE=2`; patch 0006 caps the EFB at 480
+rows, so at 2x its colour and depth take 1920 of eDRAM's 2048 tiles and no EFB pass becomes a tiled pass) and
+CubeEvil4's 16:9 (`L360_ASPECT=16:9`: rows 56..391 of 448 fill the screen, the HUD laid out for them). `main.cpp`
+sets CubeEvil4's app defaults the core alone doesn't: `RE4_DEBUG_HUD=0` (the debug build's meters, which boot test 4
+showed as a frame around the picture) and `RE4_ROOM_MENU=0` (no debug room menu), and `RE4_GX_VK_PART=0`: every EFB
+pass on the whole EFB, as dusklight-xenon's renderer draws. Boot test 4 drew most EFB passes on a part of the EFB and
+its 3D stayed black; vulkan4xenon accepted those passes (no "not supported" line), so whether that was the cause is
+open until a console run without them.
+
+Seeing the console's pictures on the PC:
+
+- `game:\shots` (the folder must exist): `L360_SHOTS` (picture numbers, default `900,2700,5400,9000`) saves the
+  display copy (`-xfb.bmp`) and the screen as presented (`-screen.bmp`); `L360_DUMPS` (game frames after the player
+  first became free, default `150,600`) marks the chunk on the game thread (`re4_gx_mark`), so the next chunk carries
+  the whole state, and saves that chunk as `gx-NNNNN.bin` (`re4_gx_frame_io.h`, big-endian) with its shots.
+- `tools/gx_dump_le.py` turns a big-endian dump (the console's or the host's `RE4_GX_DUMP`) into the PC's byte order;
+  `tools/gx_pictures.sh` draws dumps with CubeEvil4's Vulkan renderer on lavapipe, the console's way (float TEV, 2x,
+  whole EFB passes), as PPMs of the display copy and of the 16:9 or 4:3 screen. A dump right on the PC and wrong on the
+  console points at the console's drawing (vulkan4xenon, xost); wrong on both, at the data.
+- `tools/xenos_sim.py` runs what xost makes of every GX shader on xenos-toolchain's Xenos simulator, against its own
+  interpreter of the SPIR-V, for random GX-like inputs: on 2026-12-17 all 1257 checked shaders agreed.
+- A Vulkan call trace: wrap `re4vk::` function pointers after `LoadDevice` in a copy of the prepared tree and replay a
+  dump; with vulkan4xenon's rules (`src/queue.c`: colour at the lowest free tiles, depth at the top) it shows where
+  each pass sits in eDRAM. vulkan4xenon itself only runs on the console.
 
 ## Profiling
 
@@ -95,8 +120,9 @@ makes, as the console would: glslang, then xost from xSDK's `xenos-toolchain`. R
 |---|---|
 | `leon360.log` | the game's log, replaced at each start (written when the game waits, so the drive stays free) |
 | `default.log` | xSDK's log: a fault's report |
-| `leon360.env` | optional `KEY=VALUE` lines, CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`) |
+| `leon360.env` | optional `KEY=VALUE` lines: `L360_ASPECT`, `L360_SCALE`, `L360_SHOTS`, `L360_DUMPS`, and CubeEvil4's `RE4_*` switches (the console's defaults: `RE4_DEBUG_HUD=0`, `RE4_ROOM_MENU=0`, `RE4_GX_THREADS=2`, `RE4_CPU_SKIP=2`, `RE4_CPU_SKIP_STATS=1`, `RE4_GX_VK_PART=0`) |
 | `shaders\` | vulkan4xenon's compiled shaders; `shaders\gx`: CubeEvil4's SPIR-V and each room's programs |
+| `shots\` | when there: the shots and GX dumps above |
 
 ## Layout
 

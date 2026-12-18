@@ -424,6 +424,11 @@ int main()
     re4_log("leon360 %s: Xbox 360 (xSDK), hardware thread %u; main memory at 0x%08X", L360_COMMIT,
             (unsigned) xsdk_thread_hardware_thread(), (unsigned) RE4_MEM1_ADDR);
     readEnvironment();
+    // CubeEvil4's app defaults (core_mode.cpp CoreBridge_start): the debug build's own displays off (its process time
+    // and pad meters at the picture's edges, which boot test 4 showed as a frame, its heap numbers and debug text:
+    // state_trace.cpp), and New Game straight into the game, without the debug build's room menu (dolphin_os.cpp)
+    setenv("RE4_DEBUG_HUD", "0", 0);
+    setenv("RE4_ROOM_MENU", "0", 0);
     // two vertex threads, on the first core (l360_gx_worker_started); leon360.env may say otherwise
     setenv("RE4_GX_THREADS", "2", 0);
     // CubeEvil4's frame skip "as needed" (cpu_skip.cpp): while the player plays, a picture is left out once the game
@@ -431,6 +436,11 @@ int main()
     // play (game frames and pictures a second, the time between pictures). RE4_CPU_SKIP=0 in leon360.env: off.
     setenv("RE4_CPU_SKIP", "2", 0);
     setenv("RE4_CPU_SKIP_STATS", "1", 0);
+    // every EFB pass on the whole EFB (gx_vk.cpp BeginEfbArea), as dusklight-xenon's renderer begins every pass. Boot
+    // test 4 drew most EFB passes on a part of the EFB and its 3D stayed black; vulkan4xenon took those passes (its
+    // render areas path: a part is loaded, drawn and resolved alone), so this rules that path out. A part pass on a
+    // framebuffer past eDRAM would be refused outright (vulkan4xenon docs/SUPPORT.md, "Render areas")
+    setenv("RE4_GX_VK_PART", "0", 0);
     re4_set_data_dir("game:");
     l360_modules_init();
     re4_add_frame_hook(frameHook);
