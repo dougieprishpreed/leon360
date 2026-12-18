@@ -118,6 +118,20 @@ Patch 0009 (boot test 7's slow state and frame rate):
   core line is followed by `GX decoder thread: busy ... ms a chunk; the game waited for it ...`. In boot test 7 the
   decoding (`command`, `feed`, `drain`: 40 % of the game thread's instructions) held the game at 25 frames a second.
 
+Patch 0010 and the memory gauge (boot test 8 froze loading the village after 188 frames of the opening movie):
+
+- CubeEvil4's decoder let the renderer keep up to 256 MB of decoded textures (96 MB as sent), a phone's budget. Each
+  movie frame brings two new textures (1.4 MB decoded), so the movie filled the console's memory. On the console the
+  budgets are 96 MB decoded and 48 MB as sent (boot test 7's gameplay held 27 to 53 MB of images in all).
+- A texture of 128 KB or more (decoded) sent from the same address, with the same shape and other texels, lets the one
+  sent from there before go at once (the next movie frame, the next room's texture). Palette textures are left out:
+  one place may hold several palettes' versions in a picture.
+- A chunk's texture blob over 4 MB (a room's textures at its start) gives its memory back when the renderer releases
+  the chunk, so the four chunk slots don't each keep their largest room.
+- `console/xsdk/main.cpp` reads the title's free memory (`MmQueryStatistics`) every quarter second. It logs
+  `leon360: memory: N MB free` every 10 s, and under 48 MB the decoder halves its budgets. Each GX core line is
+  followed by `GX textures held by the renderer: ...`.
+
 Seeing the console's pictures on the PC:
 
 - `game:\shots` (made at the start): `L360_SHOTS` (picture numbers, none by default) saves the display copy
@@ -145,8 +159,26 @@ Seeing the console's pictures on the PC:
     tools/profile/tbprof_report.py build-host/leon360_host prof/run.0 prof/run.1 --frames 660
 
 The plugin writes its counts each time the program calls `l360_profile_mark` (when the player is free and when
-`L360_STOP_AFTER_FREE` ends the run), so the report covers gameplay alone. Counts leave out stalls (load-hit-stores,
-cache misses), which on the Xenon cost more than the instructions around them.
+`L360_STOP_AFTER_FREE` ends the run), so the report covers gameplay alone. `L360_PROFILE_AT="520,820"` adds marks
+at those frames instead, for a stretch that isn't play (the opening movie runs from about frame 440 with the movie
+pad script above). Counts leave out stalls (load-hit-stores, cache misses), which on the Xenon cost more than the
+instructions around them.
+
+The movie decoder (Sofdec, `src/lib/mpv_*.c`, `dct_fsri.c`) was written for the Gekko's paired singles. In the port
+each quantised load or store is a call to `re4_psq_l` / `re4_psq_st` (`re4_cri_port.h`), and on the Xenon each
+conversion between an integer and a float goes through memory. Boot test 8 played the opening movie at 13 frames a
+second, and the two helpers were 53 % of the game thread's instructions on the host. Two changes:
+
+- Patch 0011: the helpers always inlined, floats (the IDCT's types) moved without conversion, and no division per load.
+- `tools/prepare.py` renames the three kernels that make a macroblock's pixels (`mpvumc_OneMakeMb`, `mpvumc_BiMakeMb`,
+  `mpvumc_OutputIntra6blk`) to `..._cri`. Wrappers in their place call leon360's integer versions
+  (`core/runtime/l360_mpv.c`): the sums are whole numbers, so the bytes are the same. `L360_MPV=0` uses CRI's.
+  `L360_MPV_VERIFY=1` runs both for every macroblock and compares the bytes, the 32-byte line clears included
+  (`movie: verify: N macroblocks compared, M differ`).
+- The IDCT's column pass (`dct_fsri.c`) ends with 32 quantised pair stores to 16 bits a block, a float stored and
+  loaded back for each value. `tools/prepare.py` turns them into `L360_IDCT_ST` (`core/include/l360_idct.h`):
+  `fctiwz` + `stfiwx` to 64 integers on the stack, narrowed with the store's clamp once the block is done, so no load
+  follows its store closely. The same switches apply (`movie: verify: N IDCT blocks compared, M values differ`).
 
 ## The console's shaders
 

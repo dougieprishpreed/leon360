@@ -1,0 +1,134 @@
+diff -ruN a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
+--- a/port/whole/runtime/gx_decode.cpp	2026-12-18 11:24:29.506640840 -0500
++++ b/port/whole/runtime/gx_decode.cpp	2026-12-18 11:24:29.514615340 -0500
+@@ -303,11 +303,28 @@
+ u64 gSentBytes;
+ u64 gDecodedBytes;
+ const u32 kForgetAfter = 600;           // chunks (10-20 s)
++#ifdef LEON360_XSDK
++// leon360 (patch 0010): the Xbox 360's 512 MB hold the program, the GameCube's memory, the renderer and the
++// system. Boot test 8 froze loading the village after 188 frames of the opening movie: with the phone's budgets the
++// renderer kept some 250 MB of the movie's frames. Boot test 7's gameplay held 27 to 53 MB of images in all (the EFB
++// and its copies included).
++const u64 kSentBudget = 48u << 20;
++const u64 kDecodedBudget = 96u << 20;
++#else
+ const u64 kSentBudget = 96u << 20;      // texture bytes the renderer keeps at most
+ // Decoded: a movie (game/sofdec.cpp) brings two new textures every frame, its
+ // Y8 and C4:4 planes (1.4 MB decoded at 512 x 448); without this limit the
+ // renderer would hold some 400 MB of past frames before kForgetAfter.
+ const u64 kDecodedBudget = 256u << 20;
++#endif
++// leon360 (patch 0010): a big texture sent anew at the place in memory of one sent before, with the same shape and
++// other texels (a movie's next frame, the next room's texture), is the end of the one before: the renderer lets it
++// go at once instead of at the budget. (address, shape) -> the key last sent from there.
++const u32 kReplacedBytes = 128u << 10;  // decoded
++std::unordered_map<u64, u64> gPlaceKey;
++// The port's memory gauge (console/xsdk/main.cpp): with little memory left the budgets are halved, every chunk.
++extern "C" int l360_memory_tight(void) __attribute__((weak));
++u32 gForgotReplaced;
+ 
+ // Per chunk: texture descriptor -> key (hashing once per chunk), and what each
+ // map is bound to.
+@@ -402,7 +419,10 @@
+ 
+ void forgetTextures()
+ {
+-    if (gSequence % 64 != 0 && gSentBytes <= kSentBudget && gDecodedBytes <= kDecodedBudget) {
++    const bool tight = l360_memory_tight && l360_memory_tight();
++    const u64 sentBudget = tight ? kSentBudget / 2 : kSentBudget;
++    const u64 decodedBudget = tight ? kDecodedBudget / 2 : kDecodedBudget;
++    if (gSequence % 64 != 0 && gSentBytes <= sentBudget && gDecodedBytes <= decodedBudget) {
+         return;
+     }
+     std::vector<std::pair<u32, u64>> old;
+@@ -412,7 +432,7 @@
+     std::sort(old.begin(), old.end());
+     for (auto& o : old) {
+         bool stale = o.first + kForgetAfter < gSequence;
+-        if (!stale && gSentBytes <= kSentBudget && gDecodedBytes <= kDecodedBudget) {
++        if (!stale && gSentBytes <= sentBudget && gDecodedBytes <= decodedBudget) {
+             break;
+         }
+         auto it = gSent.find(o.second);
+@@ -424,6 +444,44 @@
+     }
+ }
+ 
++// leon360 (patch 0010): `key` sent from `place` (kReplacedBytes): the texture sent from there before goes, unless
++// it was forgotten already; maps still bound to it are bound again before the next draw.
++void forgetReplaced(u64 place, u64 key)
++{
++    u64& at = gPlaceKey[place];
++    const u64 last = at;
++    at = key;
++    if (last == 0 || last == key) {
++        return;
++    }
++    auto it = gSent.find(last);
++    if (it == gSent.end()) {
++        return;
++    }
++    gSentBytes -= it->second.bytes;
++    gDecodedBytes -= it->second.decoded;
++    gSent.erase(it);
++    for (int m = 0; m < 8; m++) {
++        if (gMapValid[m] && gMapKey[m] == last) {
++            gMapValid[m] = false;
++            gTexturesDirty = true;
++        }
++    }
++    const u32 payload[2] = {(u32) last, (u32) (last >> 32)};
++    emit(RE4_GX_OP_FORGET, payload, 2);
++    gForgotReplaced++;
++}
++
++// leon360 (patch 0010): a slot's buffers keep their size for the next chunk. A texture blob much larger than a
++// picture's (a room's textures at its start) gives its memory back when the renderer is done with it, so four slots
++// don't each hold their largest room for the rest of the run. The renderer's thread, its chunk still being read.
++void trimSlot(Chunk& c)
++{
++    if (c.blob.capacity() > (4u << 20)) {
++        std::vector<u8>().swap(c.blob);
++    }
++}
++
+ // Starts a chunk in a free slot (gMutex held). False when none is free.
+ bool beginLocked()
+ {
+@@ -707,6 +765,11 @@
+                         gDecoderBusyUs.exchange(0) / 1000.0 / 600.0, waits / 600.0,
+                         waits ? waitUs / 1000.0 / waits : 0.0);
+             }
++            // leon360 (patch 0010)
++            re4_log("GX textures held by the renderer: %u, %.1f MB as sent, %.1f MB decoded (budget %.0f); %u let go "
++                    "so far when a texture came to their place",
++                    (unsigned) gSent.size(), gSentBytes / 1048576.0, gDecodedBytes / 1048576.0,
++                    kDecodedBudget / 1048576.0, gForgotReplaced);
+             gJobCount = gJobInline = 0;
+             gIdleAt = idle;
+             gTimedChunks = 0;
+@@ -2276,6 +2339,11 @@
+             gSent[bound.key] = sent;
+             gSentBytes += bound.dataBytes;
+             gDecodedBytes += sent.decoded;
++            if (sent.decoded >= kReplacedBytes && !isCi(t.format)) {
++                // (palette textures left out: one place may hold several palettes' versions in a picture)
++                const u32 place[4] = {t.address, t.format | t.levels << 16, t.width, t.height};
++                forgetReplaced(hashWords(place, 4), bound.key);
++            }
+             gStats.textures++;
+             gStats.textureBytes += bound.dataBytes;
+             chunk()->view.textureBytes += bound.dataBytes;
+@@ -3107,6 +3175,11 @@
+ 
+ void re4_core_gx_release(const Re4GxChunk* chunk)
+ {
++    for (int i = 0; i < kSlots; i++) {
++        if (&gSlots[i].view == chunk) {
++            trimSlot(gSlots[i]);  // leon360 (patch 0010)
++        }
++    }
+     std::lock_guard<std::mutex> lock(gMutex);
+     for (int i = 0; i < kSlots; i++) {
+         if (&gSlots[i].view == chunk && gSlotState[i] == kReading) {

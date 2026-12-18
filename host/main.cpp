@@ -289,6 +289,9 @@ static void crashHandler(int sig, siginfo_t* si, void* context)
 }
 
 static unsigned gStopFrame;
+// L360_PROFILE_AT="a,b,...": l360_profile_mark(2, 3, ...) at those frames (a window that is not play, such as a movie)
+static unsigned gProfileAt[8];
+static unsigned gProfileAtN, gProfileNext;
 
 // L360_GX_CHECK=1: the GX chunks are taken as the console's renderer takes them (the decoder records every picture,
 // converting its vertices), and what it decoded is checked: the normals of the draws that have them unit length (the
@@ -444,6 +447,11 @@ static void frameHook(unsigned frame)
         }
         _exit(0);
     }
+    if (gProfileNext < gProfileAtN && frame >= gProfileAt[gProfileNext]) {
+        re4_log("leon360 host: profile mark %u at frame %u", gProfileNext + 2, frame);
+        l360_profile_mark(gProfileNext + 2);
+        gProfileNext++;
+    }
     if (gStopFrame && frame >= gStopFrame) {
         re4_log("leon360 host: %u frames, stopping", frame);
         if (gWav) {
@@ -487,6 +495,11 @@ int main(int argc, char** argv)
     }
     if (const char* stop = getenv("L360_STOP_AFTER_FREE")) {
         gStopAfterFree = (unsigned) strtoul(stop, 0, 10);
+    }
+    if (const char* at = getenv("L360_PROFILE_AT")) {
+        for (char* e = (char*) at; *at && gProfileAtN < 8; at = *e ? e + 1 : e) {
+            gProfileAt[gProfileAtN++] = (unsigned) strtoul(at, &e, 10);
+        }
     }
     if (const char* check = getenv("L360_GX_CHECK")) {
         gGxCheck = *check == '1';

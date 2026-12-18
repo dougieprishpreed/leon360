@@ -8,7 +8,7 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, and plays from the logos and title into the first area with the right picture, close to full speed once past the opening part. Still to fix: hitches and a slow spell early on, the new-game movie's sound and picture, and a white screen by some window light. The build after that test goes after those and has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
+**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, and plays from the logos and title into the first area with the right picture, close to full speed once past the opening part. The new-game movie now looks and sounds right, but it played slowly, and the game froze on a black screen right after it. The build after that test goes after both and has not been seen on a console yet. A white screen that some window light gives is still being tracked down. Discs 2 and 3 come once disc 1 is playable.
 
 ## Picture
 

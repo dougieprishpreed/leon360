@@ -259,6 +259,131 @@ def rewrite_cri_little_endian(tree: Path) -> int:
     return done
 
 
+# --- the movie's macroblocks in integers ---------------------------------------------------------------------------
+# Sofdec's three kernels that make a macroblock's pixels (mpv_umc.c) add and clamp whole numbers through the Gekko's
+# paired singles; in the port each conversion is a call to re4_psq_l / re4_psq_st and, on the Xenon, a trip through
+# memory. Boot test 8 played the opening movie at 13 frames a second. The kernels are renamed (..._cri, kept for
+# L360_MPV=0 and L360_MPV_VERIFY=1) and wrappers in their place call leon360's integer versions
+# (core/runtime/l360_mpv.c), which give the same bytes.
+MPV_KERNELS = [
+    ("void mpvumc_BiMakeMb(MPVUMC_WORK *wk, MPVUMC_OUTBLK *ob, Sint32 cbp)", "mpvumc_BiMakeMb"),
+    ("void mpvumc_OneMakeMb(MPVUMC_WORK *wk, MPVUMC_OUTBLK *ob, Sint32 cbp)", "mpvumc_OneMakeMb"),
+    ("void mpvumc_OutputIntra6blk(Uint8 *blk, MPVUMC_OUTBLK *ob, Uint8 *clip)", "mpvumc_OutputIntra6blk"),
+]
+MPV_MARK = "/* leon360 (tools/prepare.py): the macroblocks in integers */"
+MPV_WRAPPERS = MPV_MARK + """
+#include "l360_mpv.h"
+
+#define L360_MPV_OUT(ob) {(const unsigned char *)(ob) + MPVUMC_K_RT, MPVUMC_K_REF, MPVUMC_K_PITCH}
+#define L360_MPV_PTR(wk, k) (*(void **)((Uint8 *)(wk) + (k)))
+
+void mpvumc_BiMakeMb(MPVUMC_WORK *wk, MPVUMC_OUTBLK *ob, Sint32 cbp)
+{
+	const L360MpvOut o = L360_MPV_OUT(ob);
+	const int mode = l360_mpv_mode();
+	L360MpvSaved before, fast;
+	if (mode == 0) {
+		mpvumc_BiMakeMb_cri(wk, ob, cbp);
+		return;
+	}
+	if (mode == 2)
+		l360_mpv_save(&o, &before);
+	l360_mpv_bi(&o, (const unsigned char *)L360_MPV_PTR(wk, MPVUMC_K_WORK),
+		(const unsigned char *)L360_MPV_PTR(wk, MPVUMC_K_WORK2), (const short *)L360_MPV_PTR(wk, MPVUMC_K_BUF0), cbp);
+	if (mode == 2) {
+		l360_mpv_save(&o, &fast);
+		l360_mpv_restore(&o, &before);
+		mpvumc_BiMakeMb_cri(wk, ob, cbp);
+		l360_mpv_compare(&o, &fast, "two-prediction");
+	}
+}
+
+void mpvumc_OneMakeMb(MPVUMC_WORK *wk, MPVUMC_OUTBLK *ob, Sint32 cbp)
+{
+	const L360MpvOut o = L360_MPV_OUT(ob);
+	const int mode = l360_mpv_mode();
+	L360MpvSaved before, fast;
+	if (mode == 0) {
+		mpvumc_OneMakeMb_cri(wk, ob, cbp);
+		return;
+	}
+	if (mode == 2)
+		l360_mpv_save(&o, &before);
+	l360_mpv_one(&o, (const unsigned char *)L360_MPV_PTR(wk, MPVUMC_K_WORK),
+		(const short *)L360_MPV_PTR(wk, MPVUMC_K_BUF0), cbp);
+	if (mode == 2) {
+		l360_mpv_save(&o, &fast);
+		l360_mpv_restore(&o, &before);
+		mpvumc_OneMakeMb_cri(wk, ob, cbp);
+		l360_mpv_compare(&o, &fast, "one-prediction");
+	}
+}
+
+void mpvumc_OutputIntra6blk(Uint8 *blk, MPVUMC_OUTBLK *ob, Uint8 *clip)
+{
+	const L360MpvOut o = L360_MPV_OUT(ob);
+	const int mode = l360_mpv_mode();
+	L360MpvSaved before, fast;
+	if (mode == 0) {
+		mpvumc_OutputIntra6blk_cri(blk, ob, clip);
+		return;
+	}
+	if (mode == 2)
+		l360_mpv_save(&o, &before);
+	l360_mpv_intra(&o, (const short *)blk);
+	if (mode == 2) {
+		l360_mpv_save(&o, &fast);
+		l360_mpv_restore(&o, &before);
+		mpvumc_OutputIntra6blk_cri(blk, ob, clip);
+		l360_mpv_compare(&o, &fast, "intra");
+	}
+}
+"""
+
+
+def rewrite_mpv_kernels(tree: Path) -> int:
+    path = tree / "src/lib/mpv_umc.c"
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if MPV_MARK in text:
+        return len(MPV_KERNELS)
+    for head, name in MPV_KERNELS:
+        if text.count(head + "\n{") != 1:
+            sys.exit(f"mpv: mpv_umc.c: the definition of {name} not found once")
+        text = text.replace(head + "\n{", "static " + head.replace(name + "(", name + "_cri(", 1) + "\n{")
+    text = text.rstrip("\n") + "\n\n" + MPV_WRAPPERS
+    path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    return len(MPV_KERNELS)
+
+
+# The IDCT's column pass (dct_fsri.c) ends with 32 quantised pair stores to 16 bits a block: on the Xenon each value
+# is stored and loaded back to reach an integer register. They go to a block of 32-bit integers instead
+# (core/include/l360_idct.h), narrowed once the block is done.
+IDCT_MARK = "/* leon360 (tools/prepare.py): the IDCT's 16-bit stores (l360_idct.h) */"
+
+
+def rewrite_idct_stores(tree: Path) -> int:
+    path = tree / "src/lib/dct_fsri.c"
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if IDCT_MARK in text:
+        return 1
+    stores = re.compile(r"re4_psq_st\(&(x\d+), \(void \*\)\(v_dst\), 0, re4_cri_gqr\[7\]\);")
+    text, n = stores.subn(r"L360_IDCT_ST(&\1, v_dst, v_o, l360_stage, l360_idct);", text)
+    if n != 8:
+        sys.exit(f"idct: dct_fsri.c: {n} 16-bit pair stores, 8 expected")
+    for old, new in [
+        ('#include "mpv.h"\n', '#include "mpv.h"\n' + IDCT_MARK + '\n#include "l360_idct.h"\n'),
+        ("\tUint32 *out;\n\n\twork = pa->work;",
+         "\tUint32 *out;\n\tint l360_stage[64];\n\tconst int l360_idct = l360_idct_mode(re4_cri_gqr[7]);\n\n"
+         "\twork = pa->work;"),
+        ("\tidct_done:;\n", "\tidct_done:;\n\t\tif (l360_idct) l360_idct_flush(l360_stage, (Sint16 *)v_o, l360_idct);\n"),
+    ]:
+        if text.count(old) != 1:
+            sys.exit(f"idct: dct_fsri.c: {old.strip()!r} not found once")
+        text = text.replace(old, new)
+    path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    return 1
+
+
 def copy_port(ce4: Path, out: Path) -> int:
     port = out / "port"
     if port.exists():
@@ -323,6 +448,8 @@ def main() -> int:
     log(f"MEM1: {gc} fixed addresses, {phys} low-memory physical addresses")
     log(f"MEM1: {rewrite_folded_checks(tree)} folded pointer checks")
     log(f"CRI: {rewrite_cri_little_endian(tree)} little-endian changes of CubeEvil4's 0051 kept to little-endian hosts")
+    log(f"CRI: {rewrite_mpv_kernels(tree)} movie macroblock kernels in integers (core/runtime/l360_mpv.c)")
+    log(f"CRI: {rewrite_idct_stores(tree)} IDCT with its 16-bit stores batched (core/include/l360_idct.h)")
     log(f"port code copied, {copy_port(args.ce4, out)} leon360 patches applied")
     return 0
 

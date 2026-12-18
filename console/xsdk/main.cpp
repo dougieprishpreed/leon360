@@ -128,14 +128,59 @@ void flushSwapped()
     }
 }
 
+// ------------------------------------------------------------------------------------------------ the memory gauge
+// The title's free memory (MmQueryStatistics, 4 KB pages), read by the log thread every quarter second. Boot test 8
+// froze on a load after the opening movie had filled the renderer with its frames: under kTightMb the GX decoder
+// halves its texture budgets (l360_memory_tight, patch 0010), and the log has a line every 10 s and at each change of
+// state.
+const unsigned kTightMb = 48;
+std::atomic<unsigned> gFreeMb(0);
+std::atomic<int> gMemoryTight(0);
+
+unsigned freeMemoryMb()
+{
+    MM_QUERY_STATISTICS_RESULT s;
+    memset(&s, 0, sizeof s);
+    s.size = sizeof s;
+    if (!NT_SUCCESS(MmQueryStatistics(&s))) {
+        return 0;
+    }
+    return (unsigned) ((unsigned long long) s.title.available_pages * 4096u >> 20);
+}
+
+}  // namespace
+
+extern "C" int l360_memory_tight(void)
+{
+    return gMemoryTight.load(std::memory_order_relaxed);
+}
+
+namespace {
+
 void* logThread(void*)
 {
     xsdk_thread_move(1);
     long long last = monoNs();
+    long long gaugeAt = 0, gaugeLogAt = 0;
+    unsigned lowest = ~0u;
     gLogThreadUp = true;
     for (;;) {
         sleepNs(50 * 1000000LL);
         const long long now = monoNs();
+        if (now - gaugeAt >= 250 * 1000000LL) {
+            gaugeAt = now;
+            const unsigned mb = freeMemoryMb();
+            gFreeMb.store(mb);
+            lowest = mb < lowest ? mb : lowest;
+            const int tight = mb && mb < kTightMb ? 1 : 0;
+            if (tight != gMemoryTight.load() || now - gaugeLogAt >= 10 * 1000000000LL) {
+                re4_log("leon360: memory: %u MB free (the least in the last 10 s %u MB)%s", mb, lowest,
+                        tight ? "; little left: the GX textures' budgets halved" : "");
+                gaugeLogAt = now;
+                lowest = ~0u;
+                gMemoryTight.store(tight);
+            }
+        }
         pthread_mutex_lock(&gRingLock);
         const size_t used = gRingUsed;
         pthread_mutex_unlock(&gRingLock);

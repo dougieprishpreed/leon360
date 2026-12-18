@@ -1,0 +1,79 @@
+diff -ruN a/port/whole/include/re4_cri_port.h b/port/whole/include/re4_cri_port.h
+--- a/port/whole/include/re4_cri_port.h	2026-12-18 11:22:19.801315570 -0500
++++ b/port/whole/include/re4_cri_port.h	2026-12-18 11:22:19.810690970 -0500
+@@ -111,12 +111,25 @@
+     return f;
+ }
+ 
++/* leon360 (patch 0011): 2^-scale the same way, so a load needs no division. The helpers below are always inlined
++ * and take floats (types 0..3) first: the movie's IDCT (dct_fsri.c) moves floats through them, and as calls with a
++ * division each they were a third of the game thread's instructions while a movie played (boot test 8). */
++static inline float re4_gqr_inverse_power(unsigned int scale)
++{
++    int s = (int) (scale & 0x3F);
++    unsigned int bits = (unsigned int) (127 - (s >= 32 ? s - 64 : s)) << 23;
++    float f;
++    __builtin_memcpy(&f, &bits, 4);
++    return f;
++}
++
+ static inline unsigned int re4_gqr_size(unsigned int type)
+ {
+     return type == 4 || type == 6 ? 1u : type == 5 || type == 7 ? 2u : 4u;
+ }
+ 
+-static inline float re4_psq_load1(const unsigned char* p, unsigned int type, float dequant)
++static inline __attribute__((always_inline)) float re4_psq_load1(const unsigned char* p, unsigned int type,
++                                                                 float dequant)
+ {
+     switch (type) {
+     case 4:
+@@ -135,7 +148,8 @@
+     }
+ }
+ 
+-static inline void re4_psq_store1(unsigned char* p, float v, unsigned int type, float quant)
++static inline __attribute__((always_inline)) void re4_psq_store1(unsigned char* p, float v, unsigned int type,
++                                                                 float quant)
+ {
+     float q = v * quant;
+     switch (type) {
+@@ -157,19 +171,35 @@
+     }
+ }
+ 
+-static inline void re4_psq_l(re4_ps* f, const void* addr, int w, unsigned int gqr)
++static inline __attribute__((always_inline)) void re4_psq_l(re4_ps* f, const void* addr, int w, unsigned int gqr)
+ {
+     const unsigned char* p = (const unsigned char*) addr;
+     unsigned int type = (gqr >> 16) & 7;
+-    float dequant = 1.0f / re4_gqr_power(gqr >> 24);
++    if (type < 4) {
++        __builtin_memcpy(&f->ps0, p, 4);
++        if (w) {
++            f->ps1 = 1.0f;
++        } else {
++            __builtin_memcpy(&f->ps1, p + 4, 4);
++        }
++        return;
++    }
++    float dequant = re4_gqr_inverse_power(gqr >> 24);
+     f->ps0 = re4_psq_load1(p, type, dequant);
+     f->ps1 = w ? 1.0f : re4_psq_load1(p + re4_gqr_size(type), type, dequant);
+ }
+ 
+-static inline void re4_psq_st(const re4_ps* f, void* addr, int w, unsigned int gqr)
++static inline __attribute__((always_inline)) void re4_psq_st(const re4_ps* f, void* addr, int w, unsigned int gqr)
+ {
+     unsigned char* p = (unsigned char*) addr;
+     unsigned int type = gqr & 7;
++    if (type < 4) {
++        __builtin_memcpy(p, &f->ps0, 4);
++        if (!w) {
++            __builtin_memcpy(p + 4, &f->ps1, 4);
++        }
++        return;
++    }
+     float quant = re4_gqr_power(gqr >> 8);
+     re4_psq_store1(p, f->ps0, type, quant);
+     if (!w) {
