@@ -1,0 +1,409 @@
+diff -ruN a/port/whole/runtime/gx_decode.cpp b/port/whole/runtime/gx_decode.cpp
+--- a/port/whole/runtime/gx_decode.cpp	2026-12-18 17:34:59.515731783 -0500
++++ b/port/whole/runtime/gx_decode.cpp	2026-12-18 17:34:59.523659883 -0500
+@@ -118,6 +118,27 @@
+     return hashBytes((const u8*) w, (size_t) n * 4, 0x5245344758ull);
+ }
+ 
++// leon360 (patch 0012): 16 runs of 32 bytes spread over `n` (> 2048) bytes and the last 32 (textureKey)
++u64 sampleBytes(const u8* p, u32 n, u64 seed)
++{
++    u32 h1 = (u32) seed ^ 0x2545F491u;
++    u32 h2 = (u32) (seed >> 32) ^ 0x9E3779B9u;
++    const u32 step = (n / 16) & ~31u;
++    for (u32 i = 0; i <= 16; i++) {
++        const u8* q = i < 16 ? p + i * step : p + ((n - 32) & ~3u);
++        for (u32 k = 0; k < 32; k += 8) {
++            u32 a, b;
++            memcpy(&a, q + k, 4);
++            memcpy(&b, q + k + 4, 4);
++            h1 = rotl(h1 ^ (a * 0xCC9E2D51u), 15) * 5 + 0xE6546B64u;
++            h2 = rotl(h2 ^ (b * 0x1B873593u), 13) * 5 + 0x561CCD1Bu;
++        }
++    }
++    h1 = fmix(h1 ^ n);
++    h2 = fmix(h2 + h1);
++    return (u64) h2 << 32 | h1;
++}
++
+ // --- GP state -----------------------------------------------------------------
+ 
+ struct Gp {
+@@ -335,6 +356,21 @@
+     u32 address;
+ };
+ std::unordered_map<u64, Bound> gTexMemo;
++
++// leon360 (patch 0012): a texture's key without hashing all of it in every chunk. The memo above lasts one chunk,
++// so each texture a picture binds was hashed whole once a picture: 1.9 MB a picture in the village (the host profile
++// of boot test 10's build), the decoder thread's largest cost after the commands, and memory it otherwise never reads.
++// A texture of more than 2 KB keeps its key while 16 samples of 32 bytes spread over it (and its last 32) stay the
++// same, and is hashed whole again after 16 chunks: a texture loaded over it changes the samples at once; a change
++// they miss (a few texels written by the CPU) shows at most 16 pictures late.
++struct KeptKey {
++    u64 sample;
++    u64 key;
++    u32 hashedAt;  // gSequence
++};
++std::unordered_map<u64, KeptKey> gTexKept;
++const u32 kSampleAbove = 2048;
++const u32 kRehashChunks = 16;
+ // A register bindTextures() reads, a palette or an EFB copy changed since the
+ // last draw, or a chunk began: the maps are bound again.
+ bool gTexturesDirty = true;
+@@ -1350,6 +1386,7 @@
+ bool gArrayValid[16];
+ u32 gArrayGeneration;
+ u32 gArraySerial;  // arrays resolved so far (the vertex jobs' snapshots)
++u32 gArrayEpoch;   // leon360 (patch 0012): counts the times an array may have changed (draw(): its arrays kept)
+ 
+ void arraysCurrent()
+ {
+@@ -1357,6 +1394,7 @@
+     if (gArrayGeneration != generation) {
+         gArrayGeneration = generation;
+         memset(gArrayValid, 0, sizeof(gArrayValid));
++        gArrayEpoch++;
+     }
+ }
+ 
+@@ -1874,6 +1912,11 @@
+     __builtin_ia32_pause();
+ #elif defined(__arm__) || defined(__aarch64__)
+     __asm__ __volatile__("yield");
++#elif defined(__powerpc__) || defined(__PPC__)
++    // leon360 (patch 0012): the Xenon's db16cyc, the Xbox 360's YieldProcessor: this hardware thread issues nothing
++    // for 16 cycles, so the other thread of its core runs at full speed (the decoder's thread shares a core with the
++    // renderer's, the vertex workers one with each other). An ordinary no-op elsewhere.
++    __asm__ __volatile__("or 31,31,31");
+ #endif
+ }
+ 
+@@ -2077,6 +2120,13 @@
+     return true;
+ }
+ 
++// leon360 (patch 0012): the arrays draw() looked up last, kept while neither the format of its VAT nor an array
++// changes (most draws: the host profile of boot test 10's build had a dozen lookups for each of 18,000 draws a picture)
++DrawArrays gDrawArrays;
++int gDrawArraysVat = -1;
++u32 gDrawArraysFormat;
++u32 gDrawArraysEpoch;
++
+ // Decodes `count` vertices at `data` into the chunk, appends the indices. `stable`: the bytes
+ // stay where they are (a display list; the FIFO's stream moves on).
+ void draw(u8 op, u32 count, const u8* data, bool be, bool stable)
+@@ -2096,14 +2146,20 @@
+     // the arrays this format reads
+     static const Array kNone = {nullptr, 0, 0};
+     arraysCurrent();
+-    DrawArrays arrays;
+-    arrays.a[0] = f.posMode >= 2 ? array(0) : kNone;
+-    arrays.a[1] = f.nrmMode >= 2 ? array(1) : kNone;
+-    arrays.a[2] = f.clrMode[0] >= 2 ? array(2) : kNone;
+-    arrays.a[3] = f.clrMode[1] >= 2 ? array(3) : kNone;
+-    for (u32 i = 0; i < 8; i++) {
+-        arrays.a[4 + i] = f.texMode[i] >= 2 ? array(4 + i) : kNone;
++    if ((int) vat != gDrawArraysVat || gDrawArraysFormat != gFormatSerial || gDrawArraysEpoch != gArrayEpoch) {
++        DrawArrays& arrays = gDrawArrays;
++        arrays.a[0] = f.posMode >= 2 ? array(0) : kNone;
++        arrays.a[1] = f.nrmMode >= 2 ? array(1) : kNone;
++        arrays.a[2] = f.clrMode[0] >= 2 ? array(2) : kNone;
++        arrays.a[3] = f.clrMode[1] >= 2 ? array(3) : kNone;
++        for (u32 i = 0; i < 8; i++) {
++            arrays.a[4 + i] = f.texMode[i] >= 2 ? array(4 + i) : kNone;
++        }
++        gDrawArraysVat = (int) vat;
++        gDrawArraysFormat = gFormatSerial;
++        gDrawArraysEpoch = gArrayEpoch;
+     }
++    const DrawArrays& arrays = gDrawArrays;
+     // the place of the vertices and indices in the chunk (batches write there: they must not move)
+     const u32 base = (u32) c->vertices.size();
+     const size_t vertexEnd = base + (size_t) count * f.stride;
+@@ -2136,12 +2192,14 @@
+     d.matrices[1] = f.defaults[4] | f.defaults[5] << 8 | f.defaults[6] << 16 | (u32) f.defaults[7] << 24;
+     d.matrices[2] = f.defaults[8];
+     const u32 words = sizeof(Re4GxDraw) / 4;
++    static_assert(sizeof(d.matrices) == 12, "Re4GxDraw::matrices: three words");
+     Re4GxDraw last;
+     bool join = false;
+     if (c->lastDrawEnd && c->ops.size() == c->lastDrawEnd) {
+         memcpy(&last, &c->ops[c->lastDrawEnd - words], sizeof(last));
+         join = (last.primitive & 0xFF) == primitive && last.layout == d.layout && last.stride == d.stride &&
+-               memcmp(last.matrices, d.matrices, sizeof(d.matrices)) == 0 &&
++               last.matrices[0] == d.matrices[0] && last.matrices[1] == d.matrices[1] &&
++               last.matrices[2] == d.matrices[2] &&  // (leon360 patch 0012: words, not a memcmp call)
+                last.vertexOffset + last.vertexCount * last.stride == base && last.indexOffset + last.indexCount == first &&
+                last.vertexCount + count <= 0x10000;
+     }
+@@ -2294,7 +2352,24 @@
+                 bound.dataBytes = 0;
+             } else {
+                 const u32 shape[4] = {t.format, t.width, t.height, t.levels};
+-                bound.key = hashBytes(data, bound.dataBytes, hashWords(shape, 4)) | 1;
++                const u64 seed = hashWords(shape, 4);
++                if (bound.dataBytes <= kSampleAbove) {
++                    bound.key = hashBytes(data, bound.dataBytes, seed) | 1;
++                } else {
++                    // leon360 (patch 0012): the key kept while its samples stay (gTexKept)
++                    const u64 sample = sampleBytes(data, bound.dataBytes, seed);
++                    auto kept = gTexKept.find(dkey);
++                    if (kept != gTexKept.end() && kept->second.sample == sample &&
++                        gSequence - kept->second.hashedAt < kRehashChunks) {
++                        bound.key = kept->second.key;
++                    } else {
++                        bound.key = hashBytes(data, bound.dataBytes, seed) | 1;
++                        if (gTexKept.size() >= 4096) {
++                            gTexKept.clear();
++                        }
++                        gTexKept[dkey] = KeptKey{sample, bound.key, gSequence};
++                    }
++                }
+             }
+         }
+         gTexMemo[dkey] = bound;
+@@ -2413,9 +2488,11 @@
+     } else if ((reg & 0xF0) == 0xA0) {
+         gGp.arrayBase[reg & 15] = value;
+         gArrayValid[reg & 15] = false;
++        gArrayEpoch++;
+     } else if ((reg & 0xF0) == 0xB0) {
+         gGp.arrayStride[reg & 15] = value;
+         gArrayValid[reg & 15] = false;
++        gArrayEpoch++;
+     }
+ }
+ 
+@@ -2909,14 +2986,24 @@
+ // and where the port reads the decoder's state (re4_gx_bp and the like). The vertex jobs already read the game's
+ // arrays that late (until the display copy), so the game's memory holds still long enough. A retrace delivers the
+ // interrupts of what the decoder finished so far, without waiting (gx_fifo.cpp).
+-namespace {
+-
+-const u32 kRingBytes = 4u << 20;     // a picture's commands are 100 to 250 KB (boot test 7)
+-const u32 kPublishBytes = 1024;      // the decoder sees the bytes in steps this long (and at every wait)
++// leon360 (patch 0012): the ring's state outside the file (gx_internal.h), for gx_fifo.cpp's re4_gx_put_* to write a
++// word straight in
++namespace re4gx {
+ u8* gRing;
+ u32 gRingPos;                        // game thread: bytes queued
+ u32 gRingShown;                      // game thread: bytes the decoder may take (gRingWritten)
+ u32 gRingRoom;                       // game thread: the ring is full at this position (from gRingDone)
++}  // namespace re4gx
++
++namespace {
++
++using re4gx::gRing;
++using re4gx::gRingPos;
++using re4gx::gRingRoom;
++using re4gx::gRingShown;
++using re4gx::kPublishBytes;
++using re4gx::kRingBytes;
++using re4gx::publishRing;
+ alignas(64) std::atomic<u32> gRingWritten(0);
+ alignas(64) std::atomic<u32> gRingDone(0);       // decoder: fed and drained
+ alignas(64) std::atomic<int> gDecoderSleeping(0);
+@@ -2973,8 +3060,10 @@
+     return 0;
+ }
+ 
++}  // namespace
++
+ // Game thread: what was queued, for the decoder to take (seq_cst: pairs with its sleeping flag)
+-void publishRing()
++void re4gx::publishRing()
+ {
+     gRingShown = gRingPos;
+     gRingWritten.store(gRingPos);
+@@ -2984,6 +3073,8 @@
+     }
+ }
+ 
++namespace {
++
+ void waitRoom(u32 n)
+ {
+     publishRing();
+diff -ruN a/port/whole/runtime/gx_fifo.cpp b/port/whole/runtime/gx_fifo.cpp
+--- a/port/whole/runtime/gx_fifo.cpp	2026-12-18 17:34:59.526549183 -0500
++++ b/port/whole/runtime/gx_fifo.cpp	2026-12-18 17:34:59.533608183 -0500
+@@ -23,6 +23,7 @@
+ #include <atomic>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ namespace {
+@@ -253,19 +254,33 @@
+ 
+ extern "C" {
+ 
++// leon360 (patch 0012): with the decoder on its own thread and the FIFO linked (the usual case), a word goes into
++// the ring from its register (re4gx::queueFast); otherwise, and when it doesn't fit, through put() as before
+ void re4_gx_put_u8(unsigned char v)
+ {
++    if (re4gx::decoderThread > 0 && linked() && re4gx::queueFast(v, 1)) {
++        gQueued = true;
++        return;
++    }
+     put(&v, 1);
+ }
+ 
+ void re4_gx_put_u16(unsigned short v)
+ {
++    if (re4gx::decoderThread > 0 && linked() && re4gx::queueFast(v, 2)) {
++        gQueued = true;
++        return;
++    }
+     const u8 b[2] = {(u8) (v >> 8), (u8) v};
+     put(b, 2);
+ }
+ 
+ void re4_gx_put_u32(unsigned int v)
+ {
++    if (re4gx::decoderThread > 0 && linked() && re4gx::queueFast(v, 4)) {
++        gQueued = true;
++        return;
++    }
+     const u8 b[4] = {(u8) (v >> 24), (u8) (v >> 16), (u8) (v >> 8), (u8) v};
+     put(b, 4);
+ }
+@@ -364,6 +379,11 @@
+ 
+ void re4_gx_put_f32(float v)
+ {
++    // leon360 (patch 0012): a float stored as it is where its place is aligned (no trip through memory to an integer)
++    if (re4gx::decoderThread > 0 && linked() && re4gx::queueFloat(v)) {
++        gQueued = true;
++        return;
++    }
+     u32 bits;
+     memcpy(&bits, &v, 4);
+     re4_gx_put_u32(bits);
+@@ -545,17 +565,44 @@
+     return gDepthCells[cy * RE4_GX_DEPTH_W + cx] & 0x00FFFFFF;
+ }
+ 
++// leon360 (patch 0012): GXSetDrawDone (GXMisc.c, the call added by tools/prepare.py) queued a draw-done the decoder's
++// thread was not waited for since. Patch 0009 had every thread going to sleep wait for the decoder: every task of the
++// game's scheduler ends its frame asleep (TaskSleep), so the first one after Render() waited until the decoder was
++// through all of the picture's commands, and the decoder never worked while the game ran its tasks, as the GameCube's
++// graphics processor did (boot test 10: the game waited 4.4 times a picture, 3.1 ms each). Now only a sleep with a
++// draw-done queued waits (GXWaitDrawDone: Render_done, twice a picture); the others deliver what the decoder finished
++// (the token Render() ends with, which nothing waits for, at the next retrace or draw-done).
++// RE4_GX_SLEEP_SYNC=1: every sleep waits, as before.
++static bool gDrawDoneQueued;
++static int gSleepSync = -1;
++
++void re4_gx_draw_done_queued(void)
++{
++    gDrawDoneQueued = true;
++}
++
+ void re4_gx_deliver_interrupts(void)
+ {
+     if (gDelivering) {
+         return;
+     }
+     gDelivering = true;
+-    if (re4gx::decoderThread > 0 && re4_os_in_interrupt()) {
++    if (gSleepSync < 0) {
++        const char* v = getenv("RE4_GX_SLEEP_SYNC");
++        gSleepSync = v && *v == '1';
++    }
++    static bool logged;
++    if (!logged && re4gx::decoderThread > 0) {
++        logged = true;
++        re4_log("GX decoder thread: a sleeping thread waits for it %s",
++                gSleepSync ? "always (RE4_GX_SLEEP_SYNC=1)" : "only with a draw-done queued");
++    }
++    if (re4gx::decoderThread > 0 && (re4_os_in_interrupt() || !(gDrawDoneQueued || gSleepSync))) {
+         // leon360 (patch 0009): a retrace delivers what the decoder's thread finished so far, as the GameCube's
+-        // graphics processor had what it had; the CPU's waits (OSSleepThread: GXDrawDone) wait for all of it
++        // graphics processor had what it had; the CPU's waits for a draw-done (GXWaitDrawDone) wait for all of it
+         re4gx::kick();
+     } else {
++        gDrawDoneQueued = false;
+         re4gx::sync();
+     }
+     if (gPendingToken.exchange(false)) {
+diff -ruN a/port/whole/runtime/gx_internal.h b/port/whole/runtime/gx_internal.h
+--- a/port/whole/runtime/gx_internal.h	2026-12-18 17:34:59.536152183 -0500
++++ b/port/whole/runtime/gx_internal.h	2026-12-18 17:34:59.542174283 -0500
+@@ -54,6 +54,74 @@
+ // what the GP did, or changes memory it may still read.
+ void sync();
+ 
++// leon360 (patch 0012): the ring the game thread queues into (gx_decode.cpp), for gx_fifo.cpp's re4_gx_put_*: a
++// word goes straight in from its register, no byte copy and no call (the host profile of boot test 10's build: the
++// GX writes through put() and queue() were 40 % of the game thread's instructions, each word stored as bytes and
++// loaded back, a load-hit-store on the Xenon). The game thread alone touches these.
++const uint32_t kRingBytes = 4u << 20;  // a picture's commands are 100 to 250 KB (boot test 7)
++const uint32_t kPublishBytes = 1024;   // the decoder sees the bytes in steps this long (and at every wait)
++extern uint8_t* gRing;
++extern uint32_t gRingPos;    // bytes queued
++extern uint32_t gRingShown;  // bytes the decoder may take
++extern uint32_t gRingRoom;   // the ring is full at this position
++void publishRing();
++
++// The low `n` bytes of `v` (1, 2 or 4), big-endian, into the ring; false (nothing written) when they don't fit before
++// the ring's end or the decoder's position: queue() then.
++inline bool queueFast(uint32_t v, uint32_t n)
++{
++    const uint32_t pos = gRingPos;
++    const uint32_t at = pos & (kRingBytes - 1);
++    if ((int32_t) (gRingRoom - (pos + n)) < 0 || at + n > kRingBytes) {
++        return false;
++    }
++    uint8_t* to = gRing + at;
++    if (n == 4) {
++#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++        if (!(at & 3)) {
++            *(uint32_t*) to = v;
++        } else
++#endif
++        {
++            to[0] = (uint8_t) (v >> 24);
++            to[1] = (uint8_t) (v >> 16);
++            to[2] = (uint8_t) (v >> 8);
++            to[3] = (uint8_t) v;
++        }
++    } else if (n == 2) {
++        to[0] = (uint8_t) (v >> 8);
++        to[1] = (uint8_t) v;
++    } else {
++        to[0] = (uint8_t) v;
++    }
++    gRingPos = pos + n;
++    if (gRingPos - gRingShown >= kPublishBytes) {
++        publishRing();
++    }
++    return true;
++}
++
++// A float, when its place in the ring is word-aligned (a float store, no conversion through memory); false otherwise
++inline bool queueFloat(float f)
++{
++#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
++    const uint32_t pos = gRingPos;
++    const uint32_t at = pos & (kRingBytes - 1);
++    if ((at & 3) || (int32_t) (gRingRoom - (pos + 4)) < 0 || at + 4 > kRingBytes) {
++        return false;
++    }
++    *(float*) (gRing + at) = f;
++    gRingPos = pos + 4;
++    if (gRingPos - gRingShown >= kPublishBytes) {
++        publishRing();
++    }
++    return true;
++#else
++    (void) f;
++    return false;
++#endif
++}
++
+ }  // namespace re4gx
+ 
+ #endif

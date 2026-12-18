@@ -170,8 +170,12 @@ Seeing the console's pictures on the PC:
 The plugin writes its counts each time the program calls `l360_profile_mark` (when the player is free and when
 `L360_STOP_AFTER_FREE` ends the run), so the report covers gameplay alone. `L360_PROFILE_AT="520,820"` adds marks
 at those frames instead, for a stretch that isn't play (the opening movie runs from about frame 440 with the movie
-pad script above). Counts leave out stalls (load-hit-stores, cache misses), which on the Xenon cost more than the
-instructions around them.
+pad script above). Instruction counts leave out stalls, which on the Xenon cost more than the instructions around
+them. `lhs=1` (`-plugin libtbprof.so,out=...,mark=...,lhs=1`) also models the worst one, the load-hit-store: a load
+from bytes one of the last 16 stores of its thread wrote less than `lhswin` (default 32) instructions before. The
+report then ranks functions by instructions + 20 x load-hit-stores (`--lhs-cost`), about 40 cycles each at an
+in-order core's half an instruction a cycle. Integer-to-float conversions through memory, values stored as bytes and
+read back as a word, and small structs passed through the stack all show up there.
 
 The movie decoder (Sofdec, `src/lib/mpv_*.c`, `dct_fsri.c`) was written for the Gekko's paired singles. In the port
 each quantised load or store is a call to `re4_psq_l` / `re4_psq_st` (`re4_cri_port.h`), and on the Xenon each
@@ -188,6 +192,37 @@ second, and the two helpers were 53 % of the game thread's instructions on the h
   loaded back for each value. `tools/prepare.py` turns them into `L360_IDCT_ST` (`core/include/l360_idct.h`):
   `fctiwz` + `stfiwx` to 64 integers on the stack, narrowed with the store's clamp once the block is done, so no load
   follows its store closely. The same switches apply (`movie: verify: N IDCT blocks compared, M values differ`).
+
+Boot test 10 ran at 25 to 28 game frames in the village. Its log showed the game waiting for the GX decoder's thread
+4.4 times a picture, 3.1 ms each, and the decoder busy 18 to 30 ms a picture. The host profile with `lhs=1` (300
+frames of play in r100) showed where the rest went. The changes for boot test 11:
+
+- When the game waits for the decoder (patch 0012, `gx_fifo.cpp`). The game's loop is built like the GameCube's:
+  `Render()` draws the frame set up last time, the game's tasks then run while the graphics processor works, and
+  `Render_done` waits for it (`GXDrawDone`). Patch 0009 had every thread going to sleep wait for the decoder. Every
+  task of the game's scheduler ends its frame asleep (`TaskSleep`), so the first task after `Render()` waited until the
+  decoder was through the whole picture, and the decoder never worked while the tasks ran. Now only a sleep with a
+  draw-done queued waits: `tools/prepare.py` adds `re4_gx_draw_done_queued()` to `GXSetDrawDone`. Other sleeps hand
+  over what the decoder finished. That includes the token `Render()` ends with, which nothing waits for.
+  `RE4_GX_SLEEP_SYNC=1` brings back the old rule.
+- The GX FIFO writes (patch 0012, `gx_internal.h` `queueFast`). `re4_gx_put_u8/u16/u32/f32` stored each value as
+  bytes into a buffer, and `put()` and `queue()` copied them into the decoder's ring. That was 40 % of the game
+  thread's modelled cost. Now the value goes straight into the ring when it fits before the ring's end, as a word
+  (or a float) when aligned.
+- The skinning loops (`CalcSk1_x`, `CalcSk1_x2`: CubeEvil4's C `Sk1Loop` for the paired-single assembly). Six
+  conversions through memory a vertex, 136,000 load-hit-stores a frame. `tools/prepare.py` renames the loop
+  `Sk1Loop_ref` and calls `core/runtime/l360_skin.c` in its place. It works through blocks of 32 vertices:
+  integers to floats by `0x4B400000 + v`, results truncated by `fctiwz` + `stfiwx` into integers, and the store's
+  clamp after the block. The bytes are the same. `L360_SKIN=0` uses CubeEvil4's loop; `L360_SKIN=2` runs both and
+  compares them (`skin: verify: N vertices compared, M bytes differ`).
+- The decoder (patch 0012, `gx_decode.cpp`):
+  - A texture's key: the memo of texture keys lasts one chunk, so every texture a picture bound was hashed whole once a
+    picture, 1.9 MB a picture. A texture over 2 KB now keeps its key while 16 samples of 32 bytes (and its last 32)
+    stay the same, and is hashed whole again after 16 chunks.
+  - `draw()` keeps the arrays of the draw before while neither its VAT's format nor an array register changed (a dozen
+    lookups for each of 18,000 draws a picture).
+  - The draw join compares three words instead of calling `memcmp`.
+  - Its spin waits use `or 31,31,31` (the Xenon's low-priority hint) instead of nothing.
 
 ## The console's shaders
 

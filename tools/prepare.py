@@ -384,6 +384,102 @@ def rewrite_idct_stores(tree: Path) -> int:
     return 1
 
 
+# CubeEvil4's C version of the GameCube's paired-single skinning loops (Sk1Loop in src/game/trans.cpp: CalcSk1_x,
+# CalcSk1_x2) converts each component through memory on the Xenon, six load-hit-stores a vertex. It is renamed
+# Sk1Loop_ref and an Sk1Loop in its place calls leon360's batched version (core/runtime/l360_skin.c): the same bytes.
+# L360_SKIN=0 keeps CubeEvil4's, L360_SKIN=2 runs both and compares them.
+SKIN_MARK = "/* leon360 (tools/prepare.py): the skinning loops' conversions batched (core/runtime/l360_skin.c) */"
+SKIN_HEAD = "static void Sk1Loop(void* dst, const void* src, u32 n, int bytes)\n{"
+SKIN_NEXT = "// Skin `n` vertices (s16 x/y/z + s16 matrix index, 8 bytes) from src into dst"
+SKIN_WRAPPER = SKIN_MARK + """
+#include <stdlib.h>
+#include <string.h>
+extern "C" unsigned l360_skin(void* dst, const void* src, unsigned n, int bytes, float ld, float st,
+                              const float* palette, unsigned matrices);
+extern "C" int l360_skin_mode(void);
+extern "C" void l360_skin_verified(unsigned vertices, unsigned differ);
+static void Sk1Loop(void* dst, const void* src, u32 n, int bytes)
+{
+    const int mode = l360_skin_mode();
+    if (mode == 0) {
+        Sk1Loop_ref(dst, src, n, bytes);
+        return;
+    }
+    const u32 gqr = sGqr6;
+    const f32 ld = ldexpf(1.0f, -re4_gqr_scale(gqr >> 24));
+    const f32 st = ldexpf(1.0f, re4_gqr_scale(gqr >> 8));
+    const u32 type = bytes ? 6 : 7;
+    if (((gqr >> 16) & 7) != type || (gqr & 7) != type) {
+        static int reported;
+        if (!reported) {
+            reported = 1;
+            re4_log("CalcSk1: GQR6 %08lx does not match the vertex type", (unsigned long) gqr);
+        }
+    }
+    const f32* palette = (const f32*) (RE4_LC_BASE);
+    const u32 matrices = RE4_LOCKED_CACHE_SIZE / 0x30;
+    if (mode == 2) {
+        const u32 size = n * (bytes ? 3 : 6);
+        u8* mine = (u8*) malloc(size ? size : 1);
+        memcpy(mine, dst, size);
+        l360_skin(mine, src, n, bytes, ld, st, palette, matrices);
+        Sk1Loop_ref(dst, src, n, bytes);
+        u32 differ = 0;
+        for (u32 i = 0; i < size; i++) {
+            differ += mine[i] != ((const u8*) dst)[i];
+        }
+        l360_skin_verified(n, differ);
+        free(mine);
+        return;
+    }
+    if (l360_skin(dst, src, n, bytes, ld, st, palette, matrices)) {
+        static int bad;
+        if (!bad) {
+            bad = 1;
+            re4_log("CalcSk1: a matrix index outside the locked cache");
+        }
+    }
+}
+
+"""
+
+
+def rewrite_skin_loops(tree: Path) -> int:
+    path = tree / "src/game/trans.cpp"
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if SKIN_MARK in text:
+        return 1
+    if text.count(SKIN_HEAD) != 1 or text.count(SKIN_NEXT) != 1:
+        sys.exit("skin: trans.cpp: Sk1Loop or CalcSk1_x's comment not found once")
+    text = text.replace(SKIN_HEAD, SKIN_HEAD.replace("Sk1Loop(", "Sk1Loop_ref("))
+    text = text.replace(SKIN_NEXT, SKIN_WRAPPER + SKIN_NEXT)
+    path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    return 1
+
+
+# GXSetDrawDone (src/lib/GXMisc.c) tells the port's GX front end a draw-done was queued (gx_fifo.cpp, patch 0012):
+# a thread going to sleep waits for the decoder's thread only then, as GXWaitDrawDone needs.
+DRAWDONE_MARK = "/* leon360 (tools/prepare.py): GXSetDrawDone tells the GX front end (gx_fifo.cpp) */"
+
+
+def rewrite_draw_done(tree: Path) -> int:
+    path = tree / "src/lib/GXMisc.c"
+    text = path.read_text(encoding="utf-8", errors="surrogateescape")
+    if DRAWDONE_MARK in text:
+        return 1
+    for old, new in [
+        ("static GXDrawDoneCallback DrawDoneCB;\n",
+         DRAWDONE_MARK + "\nvoid re4_gx_draw_done_queued(void);\nstatic GXDrawDoneCallback DrawDoneCB;\n"),
+        ("    reg = 0x45000002;\n    GX_WRITE_RAS_REG(reg);\n",
+         "    reg = 0x45000002;\n    GX_WRITE_RAS_REG(reg);\n    re4_gx_draw_done_queued();\n"),
+    ]:
+        if text.count(old) != 1:
+            sys.exit(f"draw done: GXMisc.c: {old.strip()!r} not found once")
+        text = text.replace(old, new)
+    path.write_text(text, encoding="utf-8", errors="surrogateescape")
+    return 1
+
+
 def copy_port(ce4: Path, out: Path) -> int:
     port = out / "port"
     if port.exists():
@@ -450,6 +546,8 @@ def main() -> int:
     log(f"CRI: {rewrite_cri_little_endian(tree)} little-endian changes of CubeEvil4's 0051 kept to little-endian hosts")
     log(f"CRI: {rewrite_mpv_kernels(tree)} movie macroblock kernels in integers (core/runtime/l360_mpv.c)")
     log(f"CRI: {rewrite_idct_stores(tree)} IDCT with its 16-bit stores batched (core/include/l360_idct.h)")
+    log(f"skin: {rewrite_skin_loops(tree)} skinning loop with its conversions batched (core/runtime/l360_skin.c)")
+    log(f"GX: {rewrite_draw_done(tree)} draw-done reported to the GX front end (patch 0012)")
     log(f"port code copied, {copy_port(args.ce4, out)} leon360 patches applied")
     return 0
 
