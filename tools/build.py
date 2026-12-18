@@ -238,6 +238,12 @@ def main() -> int:
             extra.append(("render", src, Path("obj") / "render" / f"l360_{src.stem}.o", "c++", rflags))
     # the program's entry: host/ (the qemu test driver) or console/xsdk/ (the Xbox 360)
     entry_dir = ROOT / "host" if args.profile == "host" else ROOT / "console" / "xsdk"
+    # the commit built, for the log's first line (main.cpp L360_COMMIT); "-dirty" with uncommitted changes
+    git = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    commit = git.stdout.strip() if git.returncode == 0 else "unknown"
+    if commit != "unknown" and subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"],
+                                              capture_output=True, text=True).stdout.strip():
+        commit += "-dirty"
     if entry_dir.is_dir():
         host = entry_dir
         for src in sorted(host.glob("*.cpp")) + sorted(host.glob("*.c")):
@@ -245,7 +251,7 @@ def main() -> int:
             flags = ["-O2", "-g1", *prof.arch, *prof.defines, *prof.system,
                      "-std=gnu++17" if lang == "c++" else "-std=gnu99",
                      "-I", str(prep / "port" / "whole" / "runtime"), "-I", str(ROOT / "core" / "include"),
-                     "-include", str(ROOT / "core" / "include" / "leon360_port.h")]
+                     "-include", str(ROOT / "core" / "include" / "leon360_port.h"), f'-DL360_COMMIT="{commit}"']
             extra.append(("leon360", src, Path("obj") / "leon360" / "host" / (src.stem + ".o"), lang, flags))
     write_ninja(prep, out, prof, extra)
     if args.stage in ("compile", "all"):
