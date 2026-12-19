@@ -8,7 +8,7 @@ Nothing from the game is included here. You build the console program yourself, 
 
 ## Status
 
-**Early: disc 1 only, being tested on the console.** It starts on the Xbox 360 with sound and controller, and plays from the logos, the title and the new-game movie into the first area with the right picture, at 25 to 28 frames a second there. The build after that test aims at a steady 30 and has not been seen on a console yet. Discs 2 and 3 come once disc 1 is playable.
+**Fully playable with accurate fog and lighting, targeting 30 FPS at 720p.** Disc two remains untested, and overall this remains a proof of concept project since an official 360 port of Resident Evil 4 already exists.
 
 ## Picture
 
@@ -58,7 +58,3 @@ The controller rumbles when the game's would.
 - The authors of the Resident Evil 4 decompilation.
 - The authors of xSDK and vulkan4xenon, which build and draw Xbox 360 homebrew.
 - Capcom, for Resident Evil 4.
-
----
-
-leon360 is not affiliated with or endorsed by Capcom or Nintendo. Your build is made from your own copy of the game: keep it to yourself, and never share your `default.xex` or your disc image.
